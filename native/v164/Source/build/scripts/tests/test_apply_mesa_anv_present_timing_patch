@@ -1,0 +1,38 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+
+[[ $# -eq 1 ]] || {
+	echo "Usage: $0 <Mesa 26.3.0 source tree patched through 0070>" >&2
+	exit 2
+}
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+source=$(realpath "$1")
+patch_file="$root/3rdparty/mesa/patches/mesa-26.3.0/0071-renkuos-bounded-present-timing.patch"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/mesa-anv-timing.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+[[ $(<"$source/VERSION") == 26.3.0 ]]
+cd "$tmp"
+wsi=src/vulkan/wsi
+anv=src/intel/vulkan
+mkdir -p "$wsi" "$anv/renkuos"
+cp "$source/$wsi"/{present_readback.[ch],presenter.cpp,presenter.h,wsi_common_renkuos.c} "$wsi/"
+cp "$source/$anv/anv_private.h" "$anv/"
+cp "$source/$anv/renkuos/anv_kmd_backend.c" "$anv/renkuos/"
+patch -s --batch --forward --fuzz=0 -p1 < "$patch_file"
+
+# Compile the native timing helpers and real readback path with a fake clock
+# and CPU queries. No device, display or Haiku headers are needed on the host.
+sed -n '/^#define RENKU_PRESENT_LIMIT/,/^struct renku_swapchain {/{ /^struct renku_swapchain {/!p; }' \
+	"$wsi/wsi_common_renkuos.c" > timing.inc
+sed -n '/^struct anv_renkuos_submit_time {/,/^static VkResult$/{ /^static VkResult$/!p; }' \
+	"$anv/renkuos/anv_kmd_backend.c" >> timing.inc
+echo 'int64_t system_time(void);' > OS.h
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -DUSE_GCC_ATOMIC_BUILTINS \
+	-I. -I"$wsi" -I"$source/src" -I"$source/include" \
+	"$root/3rdparty/mesa/tests/test_present_timing.c" "$wsi/present_readback.c" -o test-timing
+./test-timing 2>timing.log || { cat timing.log >&2; exit 1; }
+grep -Fxq 'RENKU_CPU_SCOPE count=4 aperf=1' timing.log
+[[ $(grep -c '^RENKU_CPU i=' timing.log) == 12 ]]
+grep -Fxq 'RENKU_CPU i=176 begin_us=23 end_us=24 status=0 enabled=13 hz=5000000000,0,0,1 active_us=1,0,3,4' timing.log
+echo 'Mesa 0071 timing bounds, CPU sample guards and fence handling passed'

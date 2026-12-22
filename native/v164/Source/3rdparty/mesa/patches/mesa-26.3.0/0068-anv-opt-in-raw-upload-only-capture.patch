@@ -1,0 +1,111 @@
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -2993,0 +2994,3 @@
++      uint64_t        upload_capture_attempts;
++      uint64_t        upload_capture_skipped;
++      uint64_t        upload_capture_write_errors;
+@@ -2994,0 +2998 @@
++      bool            upload_capture_only;
+--- a/src/intel/vulkan/anv_shader.c
++++ b/src/intel/vulkan/anv_shader.c
+@@ -14,0 +15,3 @@
++DEBUG_GET_ONCE_BOOL_OPTION(anv_upload_capture_only,
++                           "RENKUOS_ANV_UPLOAD_CAPTURE_ONLY", false);
++
+@@ -24,0 +28,5 @@
++   device->shader_dump.upload_capture_attempts = 0;
++   device->shader_dump.upload_capture_skipped = 0;
++   device->shader_dump.upload_capture_write_errors = 0;
++   device->shader_dump.upload_capture_only =
++      ANV_DEBUG(SHADER_DUMP) && debug_get_option_anv_upload_capture_only();
+@@ -35,0 +44,3 @@
++   if (device->shader_dump.upload_capture_only)
++      fprintf(stderr, "RENKUOS_ANV_PATCH_0068_UPLOAD_ONLY_CAPTURE\n");
++
+@@ -44,0 +56,46 @@
++   if (device->shader_dump.upload_capture_only) {
++      bool summary_written = false;
++      bool complete = false;
++      if (device->shader_dump.archive) {
++         char summary[256];
++         simple_mtx_lock(&device->shader_dump.mutex);
++         complete = device->shader_dump.upload_capture_attempts > 0 &&
++                    device->shader_dump.upload_capture_attempts ==
++                       device->shader_dump.upload_capture_count &&
++                    device->shader_dump.upload_capture_marker_written &&
++                    device->shader_dump.upload_capture_skipped == 0 &&
++                    device->shader_dump.upload_capture_write_errors == 0;
++         int summary_size = snprintf(summary, sizeof(summary),
++            "RENKUOS_ANV_UPLOAD_CAPTURE_SUMMARY_0068\n"
++            "attempted=%" PRIu64 "\n"
++            "captured=%" PRIu32 "\n"
++            "bytes=%" PRIu64 "\n"
++            "skipped=%" PRIu64 "\n"
++            "write_errors=%" PRIu64 "\n"
++            "complete=%u\n",
++            device->shader_dump.upload_capture_attempts,
++            device->shader_dump.upload_capture_count,
++            device->shader_dump.upload_capture_bytes,
++            device->shader_dump.upload_capture_skipped,
++            device->shader_dump.upload_capture_write_errors,
++            complete ? 1 : 0);
++         if (summary_size > 0 && summary_size < (int)sizeof(summary)) {
++            summary_written = debug_archiver_try_write_file(
++               device->shader_dump.archive, "ANV_SHADER_CAPTURE_0068.summary",
++               summary, summary_size);
++         }
++         simple_mtx_unlock(&device->shader_dump.mutex);
++      }
++      if (!complete || !summary_written) {
++         fprintf(stderr,
++            "RENKUOS_ANV_PATCH_0068_CAPTURE_INCOMPLETE attempted=%" PRIu64
++            " captured=%" PRIu32 " skipped=%" PRIu64 " write_errors=%" PRIu64
++            " summary_written=%u\n",
++            device->shader_dump.upload_capture_attempts,
++            device->shader_dump.upload_capture_count,
++            device->shader_dump.upload_capture_skipped,
++            device->shader_dump.upload_capture_write_errors,
++            summary_written ? 1 : 0);
++      }
++   }
++
+@@ -80,0 +138,3 @@
++   if (device->shader_dump.upload_capture_only)
++      return;
++
+@@ -124,4 +184,15 @@
+-   if (!device->shader_dump.archive || size == 0 || size > max_shader_bytes)
+-      return;
+-
+-   simple_mtx_lock(&device->shader_dump.mutex);
++   if (device->shader_dump.upload_capture_only) {
++      simple_mtx_lock(&device->shader_dump.mutex);
++      device->shader_dump.upload_capture_attempts++;
++      if (!device->shader_dump.archive || size == 0 || size > max_shader_bytes) {
++         device->shader_dump.upload_capture_skipped++;
++         if (!device->shader_dump.archive)
++            device->shader_dump.upload_capture_write_errors++;
++         simple_mtx_unlock(&device->shader_dump.mutex);
++         return;
++      }
++   } else {
++      if (!device->shader_dump.archive || size == 0 || size > max_shader_bytes)
++         return;
++      simple_mtx_lock(&device->shader_dump.mutex);
++   }
+@@ -129,0 +201,2 @@
++      if (device->shader_dump.upload_capture_only)
++         device->shader_dump.upload_capture_skipped++;
+@@ -140,0 +214,4 @@
++         if (device->shader_dump.upload_capture_only) {
++            device->shader_dump.upload_capture_skipped++;
++            device->shader_dump.upload_capture_write_errors++;
++         }
+@@ -157,0 +235,3 @@
++   } else if (device->shader_dump.upload_capture_only) {
++      device->shader_dump.upload_capture_skipped++;
++      device->shader_dump.upload_capture_write_errors++;
+@@ -165,0 +246,3 @@
++      return;
++
++   if (device->shader_dump.upload_capture_only)

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -669,3 +669,6 @@
+       }
+-      fprintf(stderr, "RENKUOS_ANV_PATCH_0080_SUBMISSION_DIAGNOSTICS\n"
++      _Static_assert(INTEL_RENDER_MAX_LINEAR_PRIMARY_SIZE == 1024 * 1024,
++                     "linear primary ABI mismatch");
++      fprintf(stderr, "RENKUOS_ANV_PATCH_0081_BOUNDED_PRIMARY\n"
++                      "RENKUOS_ANV_PATCH_0080_SUBMISSION_DIAGNOSTICS\n"
+                       "RenkuOS ANV join reject reason=%s index=%u checked=%u"
+--- a/src/intel/vulkan/renkuos/renkuos_transfer_capture.h
++++ b/src/intel/vulkan/renkuos/renkuos_transfer_capture.h
+@@ -67 +67 @@
+-	const size_t kMaxBytes = 128 * 1024;
++	const size_t kMaxBytes = 1024 * 1024;

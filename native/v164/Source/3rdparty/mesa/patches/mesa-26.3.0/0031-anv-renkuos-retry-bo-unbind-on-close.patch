@@ -1,0 +1,145 @@
+From: RenkuOS Mesa Integration <mesa@renkuos.invalid>
+Subject: anv: retry VM unbind before destroying RenkuOS BOs
+
+ANV does not cancel BO destruction when vm_unbind_bo fails. Retry unbind in
+the RenkuOS close callback and preserve the buffer object and VA reservation
+if the kernel still reports an active root lease or another unbind error. A
+missing binding is expected for allocation failure paths and after ANV
+already unbound the BO.
+
+diff --git a/src/intel/vulkan/anv_kmd_backend.h b/src/intel/vulkan/anv_kmd_backend.h
+--- a/src/intel/vulkan/anv_kmd_backend.h
++++ b/src/intel/vulkan/anv_kmd_backend.h
+@@ -236,3 +236,6 @@
+ bool anv_renkuos_cpu_syncs_supported(
+    uint32_t wait_count, const struct vk_sync_wait *waits,
+    uint32_t signal_count, const struct vk_sync_signal *signals);
++bool anv_renkuos_release_bo_vma_after_unbind(
++   struct anv_device *device, struct anv_bo *bo, int32_t status);
++
+diff --git a/src/intel/vulkan/renkuos/anv_kmd_backend.c b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -604,10 +615,18 @@
+       .abi_version = INTEL_RENDER_ABI_VERSION_1,
+       .handle = bo->gem_handle,
+    };
++   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_VM_UNBIND,
++                           &request, sizeof(request));
++   if (!anv_renkuos_release_bo_vma_after_unbind(device, bo, status)) {
++      mesa_loge("RenkuOS ANV: VM unbind before buffer destroy failed: %"PRId32,
++                status);
++      return;
++   }
++
+    ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_UNMAP,
+          &request, sizeof(request));
+-   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_DESTROY,
+-                           &request, sizeof(request));
++   status = ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_DESTROY,
++                  &request, sizeof(request));
+    if (status != B_OK)
+       mesa_loge("RenkuOS ANV: buffer destroy failed: %"PRId32, status);
+ }
+@@ -815,1 +815,22 @@
+ }
++
++bool
++anv_renkuos_release_bo_vma_after_unbind(struct anv_device *device,
++                                        struct anv_bo *bo, int32_t status)
++{
++   /* B_BAD_VALUE means the BO has no VM mapping. This is expected after
++    * allocation failure or after anv_bo_finish already unbound the BO.
++    * Preserve the VA reservation for every other unbind error.
++    */
++   if (device == NULL || bo == NULL ||
++       (status != B_OK && status != B_BAD_VALUE))
++      return false;
++
++   /* anv_bo_finish frees the reservation after a successful first unbind.
++    * Reuse its helper here so the retry path follows the same VMA rules.
++    */
++   if (bo->vma_heap != NULL)
++      anv_bo_vma_free(device, bo);
++
++   return true;
++}
+diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -1586,2 +1586,2 @@
+-static void
++void
+ anv_bo_vma_free(struct anv_device *device, struct anv_bo *bo)
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -3275,1 +3275,2 @@
++void anv_bo_vma_free(struct anv_device *device, struct anv_bo *bo);
+ uint64_t anv_vma_alloc(struct anv_device *device,
+diff --git a/src/intel/vulkan/tests/anv_renkuos_backend_test.c b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+--- a/src/intel/vulkan/tests/anv_renkuos_backend_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+@@ -28,6 +28,62 @@
+    ASSERT(anv_kmd_backend_get(INTEL_KMD_TYPE_XE) == NULL);
+    ASSERT(anv_kmd_backend_get(INTEL_KMD_TYPE_RENKUOS) == backend);
+ 
++   struct anv_device vma_device = {};
++   simple_mtx_init(&vma_device.vma_mutex, mtx_plain);
++   util_vma_heap_init(&vma_device.vma_hi, UINT64_C(0x100000000),
++                      UINT64_C(0x100000));
++   struct anv_bo never_allocated_bo = { .offset = -1 };
++   ASSERT(anv_renkuos_release_bo_vma_after_unbind(
++      &vma_device, &never_allocated_bo, B_BAD_VALUE));
++   ASSERT(never_allocated_bo.vma_heap == NULL);
++
++   struct anv_bo retry_bo = { .size = 4096 };
++   retry_bo.offset = anv_vma_alloc(&vma_device, retry_bo.size, 4096,
++                                   ANV_BO_ALLOC_INTERNAL, 0,
++                                   &retry_bo.vma_heap);
++   ASSERT(retry_bo.offset != 0);
++   ASSERT(retry_bo.vma_heap == &vma_device.vma_hi);
++   ASSERT(!anv_renkuos_release_bo_vma_after_unbind(
++      &vma_device, &retry_bo, B_NO_MEMORY));
++   ASSERT(!anv_renkuos_release_bo_vma_after_unbind(
++      &vma_device, &retry_bo, B_BUSY));
++   ASSERT(retry_bo.vma_heap == &vma_device.vma_hi);
++   ASSERT(!util_vma_heap_alloc_addr(&vma_device.vma_hi,
++                                    intel_48b_address(retry_bo.offset),
++                                    retry_bo.size));
++
++   ASSERT(anv_renkuos_release_bo_vma_after_unbind(
++      &vma_device, &retry_bo, B_OK));
++   ASSERT(retry_bo.vma_heap == NULL);
++   ASSERT(util_vma_heap_alloc_addr(&vma_device.vma_hi,
++                                   intel_48b_address(retry_bo.offset),
++                                   retry_bo.size));
++   anv_vma_free(&vma_device, &vma_device.vma_hi, retry_bo.offset,
++                retry_bo.size);
++   ASSERT(anv_renkuos_release_bo_vma_after_unbind(
++      &vma_device, &retry_bo, B_BAD_VALUE));
++   ASSERT(retry_bo.vma_heap == NULL);
++
++   struct anv_bo first_unbind_bo = { .size = 4096 };
++   first_unbind_bo.offset = anv_vma_alloc(&vma_device, first_unbind_bo.size,
++                                          4096, ANV_BO_ALLOC_INTERNAL, 0,
++                                          &first_unbind_bo.vma_heap);
++   ASSERT(first_unbind_bo.offset != 0);
++   anv_vma_free(&vma_device, first_unbind_bo.vma_heap,
++                first_unbind_bo.offset, first_unbind_bo.size);
++   first_unbind_bo.vma_heap = NULL;
++   ASSERT(anv_renkuos_release_bo_vma_after_unbind(
++      &vma_device, &first_unbind_bo, B_BAD_VALUE));
++   ASSERT(first_unbind_bo.vma_heap == NULL);
++   ASSERT(util_vma_heap_alloc_addr(&vma_device.vma_hi,
++                                   intel_48b_address(first_unbind_bo.offset),
++                                   first_unbind_bo.size));
++   anv_vma_free(&vma_device, &vma_device.vma_hi, first_unbind_bo.offset,
++                first_unbind_bo.size);
++
++   util_vma_heap_finish(&vma_device.vma_hi);
++   simple_mtx_destroy(&vma_device.vma_mutex);
++
+    ASSERT(backend->gem_create != NULL);
+    ASSERT(backend->gem_create_userptr != NULL);
+    ASSERT(backend->gem_close != NULL);

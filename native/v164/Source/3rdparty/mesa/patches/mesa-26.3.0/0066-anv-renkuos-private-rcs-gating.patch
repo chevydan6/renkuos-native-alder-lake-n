@@ -1,0 +1,670 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RenkuOS Graphics Work <graphics@renkuos.invalid>
+Date: Sat, 12 Dec 2026 00:00:00 +0900
+Subject: [PATCH] anv: restore exact private RCS gating and native WSI hooks
+SPDX-License-Identifier: MIT
+
+Keep context-isolated RenderDevice admission as the ordinary path. Admit the
+separate validated/private RCS capability contracts only with their exact
+capability and engine masks, and require the corresponding owner operation
+set. Gate private-mode swapchain exposure behind RENKUOS_EXPERIMENTAL_WSI.
+The marker is linked through the private operation check for runtime identity.
+
+Also restore the physical-device field, ANV context-state selection, and WSI
+callbacks required by the RenkuOS overlay. Update the queue request unit
+assertion to the current RenderDevice field name.
+
+---
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -1497,7 +1497,12 @@
+     struct list_head                            link;
+ 
+     struct anv_instance *                       instance;
++#ifdef __HAIKU__
++    char                                        path[256];
++    bool                                        renkuos_private_rcs;
++#else
+     char                                        path[20];
++#endif
+     struct intel_device_info                      info;
+     const struct anv_kmd_backend *              kmd_backend;
+ 
+--- a/src/intel/vulkan/anv_renkuos_discovery.h
++++ b/src/intel/vulkan/anv_renkuos_discovery.h
+@@ -43,6 +43,41 @@
+ }
+ 
+ uint32_t anv_renkuos_backend_operation_mask(void);
++uint32_t anv_renkuos_private_backend_operation_mask(void);
++const char *anv_renkuos_private_gate_marker(void);
++
++/* Private/validated RCS is an exact capability contract. Do not infer it
++ * from a render node or a partial capability bitmask. */
++static inline bool
++anv_renkuos_private_rcs_supported(
++   const struct intel_render_device_info *info)
++{
++   const uint32_t required = INTEL_RENDER_CAP_CPU_BUFFER_OBJECTS |
++      INTEL_RENDER_CAP_VM_BIND | INTEL_RENDER_CAP_PRIVATE_RCS;
++   return info != NULL && info->capabilities == required &&
++          info->engine_mask == INTEL_RENDER_ENGINE_RENDER;
++}
++
++static inline bool
++anv_renkuos_validated_rcs_supported(
++   const struct intel_render_device_info *info)
++{
++   const uint32_t required = INTEL_RENDER_CAP_CPU_BUFFER_OBJECTS |
++      INTEL_RENDER_CAP_VM_BIND | INTEL_RENDER_CAP_QUEUE_SUBMIT |
++      INTEL_RENDER_CAP_VALIDATED_RCS;
++   return anv_renkuos_private_rcs_supported(info) ||
++      (info != NULL && info->capabilities == required &&
++       info->engine_mask == INTEL_RENDER_ENGINE_RENDER);
++}
++
++static inline uint32_t
++anv_renkuos_backend_operations_for(
++   const struct intel_render_device_info *info)
++{
++   return anv_renkuos_validated_rcs_supported(info) ?
++      anv_renkuos_private_backend_operation_mask() :
++      anv_renkuos_backend_operation_mask();
++}
+ 
+ /* RenderDevice currently provides no external memory or sync handle transport. */
+ static inline bool
+@@ -65,6 +100,9 @@
+    const struct intel_render_device_info *info,
+    uint32_t backend_operations)
+ {
++   const bool validated_rcs = anv_renkuos_validated_rcs_supported(info);
++   const uint32_t required_operations = ANV_RENKUOS_REQUIRED_BACKEND_OPERATIONS &
++      ~(validated_rcs ? ANV_RENKUOS_BACKEND_TIMELINE_SYNC : 0);
+    const uint32_t required_capabilities =
+       INTEL_RENDER_CAP_BUFFER_OBJECTS |
+       INTEL_RENDER_CAP_VM_BIND |
+@@ -78,10 +116,10 @@
+        info->vendor_id != 0x8086 ||
+        info->device_id != INTEL_RENDER_N100_DEVICE_ID ||
+        info->graphics_generation != 12 ||
+-       (info->capabilities & required_capabilities) != required_capabilities ||
++       (!validated_rcs &&
++        (info->capabilities & required_capabilities) != required_capabilities) ||
+        (info->engine_mask & INTEL_RENDER_ENGINE_RENDER) == 0 ||
+-       (backend_operations & ANV_RENKUOS_REQUIRED_BACKEND_OPERATIONS) !=
+-          ANV_RENKUOS_REQUIRED_BACKEND_OPERATIONS)
++       (backend_operations & required_operations) != required_operations)
+       return false;
+ 
+    for (unsigned i = 0;
+--- a/src/intel/vulkan/anv_renkuos_discovery.c
++++ b/src/intel/vulkan/anv_renkuos_discovery.c
+@@ -6,6 +6,12 @@
+ 
+ #ifdef ANV_USE_RENKUOS_DISCOVERY
+ 
++const char *
++anv_renkuos_private_gate_marker(void)
++{
++   return "RENKUOS_ANV_PATCH_0066_PRIVATE_RCS_GATE";
++}
++
+ #include "anv_private.h"
+ #include "anv_kmd_backend.h"
+ 
+@@ -121,7 +127,7 @@
+             .path = path,
+          };
+          VkResult result = anv_renkuos_create_physical_device_if_supported(
+-            vk_instance, &info, anv_renkuos_backend_operation_mask(), fd,
++            vk_instance, &info, anv_renkuos_backend_operations_for(&info), fd,
+             anv_renkuos_create_physical_device, close, &candidate);
+          if (result != VK_SUCCESS) {
+             closedir(directory);
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -13,6 +13,7 @@
+ #include <sys/mman.h>
+ #include <inttypes.h>
+ #include <stdint.h>
++#include <string.h>
+ #include <unistd.h>
+ #include "util/os_time.h"
+ 
+@@ -835,6 +836,27 @@
+    return operations;
+ }
+ 
++uint32_t
++anv_renkuos_private_backend_operation_mask(void)
++{
++   const struct anv_kmd_backend *backend = anv_renkuos_kmd_backend_get();
++   if (strcmp(anv_renkuos_private_gate_marker(),
++              "RENKUOS_ANV_PATCH_0066_PRIVATE_RCS_GATE") != 0)
++      return 0;
++   uint32_t operations = anv_renkuos_backend_operation_mask();
++   if (backend == NULL)
++      return 0;
++   if (backend->queue_create_engine != NULL &&
++       backend->queue_destroy_engine != NULL)
++      operations |= ANV_RENKUOS_BACKEND_QUEUE;
++   if (backend->queue_exec_locked != NULL &&
++       backend->queue_exec_async != NULL)
++      operations |= ANV_RENKUOS_BACKEND_VALIDATED_SUBMISSION;
++   if (backend->device_check_status != NULL)
++      operations |= ANV_RENKUOS_BACKEND_DEVICE_STATUS;
++   return operations;
++}
++
+ const struct anv_kmd_backend *
+ anv_renkuos_kmd_backend_get(void)
+ {
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -503,9 +503,12 @@
+       .KHR_spirv_1_4                         = true,
+       .KHR_storage_buffer_storage_class      = true,
+ #ifdef ANV_USE_WSI_PLATFORM
+-      .KHR_swapchain                         = true,
+-      .KHR_swapchain_maintenance1            = true,
+-      .KHR_swapchain_mutable_format          = true,
++      .KHR_swapchain                         = !device->renkuos_private_rcs ||
++         debug_get_bool_option("RENKUOS_EXPERIMENTAL_WSI", false),
++      .KHR_swapchain_maintenance1            = !device->renkuos_private_rcs ||
++         debug_get_bool_option("RENKUOS_EXPERIMENTAL_WSI", false),
++      .KHR_swapchain_mutable_format          = !device->renkuos_private_rcs ||
++         debug_get_bool_option("RENKUOS_EXPERIMENTAL_WSI", false),
+ #endif
+       .KHR_synchronization2                  = true,
+       .KHR_timeline_semaphore                = true,
+@@ -729,7 +732,11 @@
+                                                   pdevice->emu_astc_ldr,
+       .textureCompressionBC                     = true,
+       .occlusionQueryPrecise                    = true,
++#ifdef __HAIKU__
++      .pipelineStatisticsQuery                  = !pdevice->renkuos_private_rcs,
++#else
+       .pipelineStatisticsQuery                  = true,
++#endif
+       .vertexPipelineStoresAndAtomics           = true,
+       .fragmentStoresAndAtomics                 = true,
+       .shaderTessellationAndGeometryPointSize   = true,
+@@ -3426,7 +3433,7 @@
+ 
+    if (render_info == NULL || path == NULL || out == NULL ||
+        !anv_renkuos_device_can_create_vulkan(
+-          render_info, anv_renkuos_backend_operation_mask()) ||
++          render_info, anv_renkuos_backend_operations_for(render_info)) ||
+        !intel_get_device_info_from_pci_id(render_info->device_id, &devinfo)) {
+       result = VK_ERROR_INCOMPATIBLE_DRIVER;
+       goto fail_fd;
+@@ -3435,8 +3442,9 @@
+    devinfo.kmd_type = INTEL_KMD_TYPE_RENKUOS;
+    devinfo.has_context_isolation =
+       anv_renkuos_context_isolation_supported(render_info);
++   const bool private_rcs = anv_renkuos_validated_rcs_supported(render_info);
+    if (devinfo.ver < 9 || devinfo.ver > 30 ||
+-       !devinfo.has_context_isolation) {
++       (!devinfo.has_context_isolation && !private_rcs)) {
+       result = VK_ERROR_INCOMPATIBLE_DRIVER;
+       goto fail_fd;
+    }
+@@ -3475,6 +3483,7 @@
+    }
+    snprintf(device->path, ARRAY_SIZE(device->path), "%s", path);
+ 
++   device->renkuos_private_rcs = private_rcs;
+    device->info = devinfo;
+    device->kmd_backend = anv_kmd_backend_get(device->info.kmd_type);
+    if (!anv_kmd_backend_is_complete(device->kmd_backend)) {
+--- a/src/intel/vulkan/anv_instance.c
++++ b/src/intel/vulkan/anv_instance.c
+@@ -4,6 +4,9 @@
+ 
+ #include "anv_private.h"
+ #include "anv_api_version.h"
++#ifdef __HAIKU__
++#include "wsi_common_private.h"
++#endif
+ 
+ static const struct debug_control debug_control[] = {
+    { "desc-dirty",                ANV_DEBUG_DESCRIPTOR_DIRTY},
+@@ -78,6 +81,17 @@
+ #endif
+ };
+ 
++static struct vk_instance_extension_table
++anv_instance_extensions_for_process(void)
++{
++   struct vk_instance_extension_table extensions = instance_extensions;
++#ifdef __HAIKU__
++   extensions.KHR_surface =
++      debug_get_bool_option("RENKUOS_EXPERIMENTAL_WSI", false);
++#endif
++   return extensions;
++}
++
+ VkResult anv_EnumerateInstanceExtensionProperties(
+     const char*                                 pLayerName,
+     uint32_t*                                   pPropertyCount,
+@@ -86,8 +100,10 @@
+    if (pLayerName)
+       return vk_error(NULL, VK_ERROR_LAYER_NOT_PRESENT);
+ 
++   const struct vk_instance_extension_table extensions =
++      anv_instance_extensions_for_process();
+    return vk_enumerate_instance_extension_properties(
+-      &instance_extensions, pPropertyCount, pProperties);
++      &extensions, pPropertyCount, pProperties);
+ }
+ 
+ VkResult anv_CreateInstance(
+@@ -114,7 +130,9 @@
+    vk_instance_dispatch_table_from_entrypoints(
+       &dispatch_table, &wsi_instance_entrypoints, false);
+ 
+-   result = vk_instance_init(&instance->vk, &instance_extensions,
++   const struct vk_instance_extension_table extensions =
++      anv_instance_extensions_for_process();
++   result = vk_instance_init(&instance->vk, &extensions,
+                              &dispatch_table, pCreateInfo, pAllocator);
+    if (result != VK_SUCCESS) {
+       vk_free(pAllocator, instance);
+@@ -164,6 +182,11 @@
+     const char*                                 pName)
+ {
+    ANV_FROM_HANDLE(anv_instance, instance, _instance);
++#ifdef __HAIKU__
++   if (instance && pName && instance->vk.enabled_extensions.KHR_surface &&
++       strcmp(pName, "vkRenkuCreateWindowSurface") == 0)
++      return (PFN_vkVoidFunction)vkRenkuCreateWindowSurface;
++#endif
+    return vk_instance_get_proc_addr(instance ? &instance->vk : NULL,
+                                     &anv_instance_entrypoints,
+                                     pName);
+--- a/src/intel/vulkan/anv_wsi.c
++++ b/src/intel/vulkan/anv_wsi.c
+@@ -23,7 +23,11 @@
+ 
+ #include "anv_private.h"
+ #include "anv_measure.h"
++#include "anv_kmd_backend.h"
+ #include "wsi_common.h"
++#ifdef __HAIKU__
++#include "wsi_common_private.h"
++#endif
+ #include "vk_fence.h"
+ #include "vk_queue.h"
+ #include "vk_semaphore.h"
+@@ -119,3 +123,46 @@
+ 
+    return result;
+ }
++
++#ifdef __HAIKU__
++bool
++wsi_renkuos_anv_present_supported(const struct wsi_device *wsi, uint32_t index)
++{
++   ANV_FROM_HANDLE(anv_physical_device, physical, wsi->pdevice);
++   return physical->info.kmd_type == INTEL_KMD_TYPE_RENKUOS &&
++          physical->renkuos_private_rcs &&
++          index < physical->queue.family_count &&
++          (physical->queue.families[index].queueFlags & VK_QUEUE_GRAPHICS_BIT);
++}
++
++VkResult
++wsi_renkuos_anv_signal_acquire(VkDevice handle, VkSemaphore semaphore_handle,
++                                VkFence fence_handle)
++{
++   ANV_FROM_HANDLE(anv_device, device, handle);
++   VK_FROM_HANDLE(vk_semaphore, semaphore, semaphore_handle);
++   VK_FROM_HANDLE(vk_fence, fence, fence_handle);
++   struct vk_sync *semaphore_sync = NULL, *fence_sync = NULL;
++   const struct vk_sync_type *type = anv_renkuos_host_sync_type();
++   VkResult result = VK_SUCCESS;
++
++   if (semaphore)
++      result = vk_sync_create(&device->vk, type, 0, 1, &semaphore_sync);
++   if (result == VK_SUCCESS && fence)
++      result = vk_sync_create(&device->vk, type, 0, 1, &fence_sync);
++   if (result != VK_SUCCESS) {
++      if (semaphore_sync)
++         vk_sync_destroy(&device->vk, semaphore_sync);
++      return result;
++   }
++   if (semaphore) {
++      vk_semaphore_reset_temporary(&device->vk, semaphore);
++      semaphore->temporary = semaphore_sync;
++   }
++   if (fence) {
++      vk_fence_reset_temporary(&device->vk, fence);
++      fence->temporary = fence_sync;
++   }
++   return VK_SUCCESS;
++}
++#endif
+--- a/src/intel/vulkan/genX_init_state.c
++++ b/src/intel/vulkan/genX_init_state.c
+@@ -176,6 +176,21 @@
+ #endif
+ }
+ 
++static bool
++owner_restores_gen12_anv_context(const struct anv_physical_device *pdevice)
++{
++#if GFX_VERx10 == 120 && defined(__HAIKU__)
++   /* The private RenkuOS owner installs the matching register values in
++    * both client and retirement contexts before publishing client work.
++    */
++   return pdevice->info.kmd_type == INTEL_KMD_TYPE_RENKUOS &&
++          pdevice->renkuos_private_rcs;
++#else
++   (void)pdevice;
++   return false;
++#endif
++}
++
+ static void
+ init_common_queue_state(struct anv_queue *queue, struct anv_batch *batch)
+ {
+@@ -186,7 +201,17 @@
+     * so it never changes throughout the lifetime of the VkDevice.
+     */
+    const struct intel_l3_config *cfg = intel_get_default_l3_config(device->info);
+-   genX(emit_l3_config)(batch, device, cfg);
++   /* The private GFX12 owner restores the default 32-way URB and 88-way
++    * all-client L3 partition. Other configurations keep their batch write.
++    */
++   const bool owner_restores_l3 =
++      owner_restores_gen12_anv_context(device->physical) &&
++      cfg && cfg->n[INTEL_L3P_URB] == 32 && cfg->n[INTEL_L3P_ALL] == 88 &&
++      !cfg->n[INTEL_L3P_SLM] && !cfg->n[INTEL_L3P_DC] &&
++      !cfg->n[INTEL_L3P_RO] && !cfg->n[INTEL_L3P_IS] &&
++      !cfg->n[INTEL_L3P_C] && !cfg->n[INTEL_L3P_T] && !cfg->n[INTEL_L3P_TC];
++   if (!owner_restores_l3)
++      genX(emit_l3_config)(batch, device, cfg);
+    device->l3_config = device->l3_slm_config = cfg;
+ #else
+    device->l3_config = intel_get_l3_config(
+@@ -285,14 +310,20 @@
+          sba.IndirectObjectBaseAddressModifyEnable = true;
+          sba.IndirectObjectBufferSizeModifyEnable = true;
+ 
+-         sba.InstructionBaseAddress =
+-            (struct anv_address) {
+-            .offset = device->physical->va.shader_heap.addr,
+-         };
+-         sba.InstructionBufferSize =
+-            device->physical->va.shader_heap.size / 4096;
+-         sba.InstructionBaseAddressModifyEnable = true;
+-         sba.InstructionBuffersizeModifyEnable = true;
++         /* The private GFX12 setup batch has no shader references and
++          * shader heap BOs are allocated lazily. The command buffer emits
++          * the instruction base and limit before it references shaders.
++          */
++         if (!owner_restores_gen12_anv_context(device->physical)) {
++            sba.InstructionBaseAddress =
++               (struct anv_address) {
++               .offset = device->physical->va.shader_heap.addr,
++            };
++            sba.InstructionBufferSize =
++               device->physical->va.shader_heap.size / 4096;
++            sba.InstructionBaseAddressModifyEnable = true;
++            sba.InstructionBuffersizeModifyEnable = true;
++         }
+ 
+ #if GFX_VER >= 11
+          sba.BindlessSamplerStateBaseAddress = ANV_NULL_ADDRESS;
+@@ -337,11 +368,15 @@
+       }
+ #endif
+ 
+-      struct mi_builder b;
+-      mi_builder_init(&b, device->info, batch);
+-
+-      mi_store(&b, mi_reg64(ANV_BINDLESS_SURFACE_BASE_ADDR_REG),
+-                   mi_imm(anv_physical_device_get_internal_surface_state_pool_va(device->physical)->addr));
++      /* Surface-base tracking via GPR13 only has consumers on GFX12.5
++       * and later. The RenkuOS GFX12 private queue does not need the write.
++       */
++      if (!owner_restores_gen12_anv_context(device->physical)) {
++         struct mi_builder b;
++         mi_builder_init(&b, device->info, batch);
++         mi_store(&b, mi_reg64(ANV_BINDLESS_SURFACE_BASE_ADDR_REG),
++                  mi_imm(anv_physical_device_get_internal_surface_state_pool_va(device->physical)->addr));
++      }
+    }
+ #endif /* GFX_VER >= 12 */
+ 
+@@ -381,9 +416,11 @@
+ #endif
+ 
+    /* Always use Thread Group Preemption granularity level for Media/GPGPU */
+-   anv_batch_write_reg(batch, GENX(CS_CHICKEN1), cc1) {
+-      cc1.MediaAndGPGPUPreemptionControl = ThreadGroupPreemption;
+-      cc1.MediaAndGPGPUPreemptionControlMask = 0x3;
++   if (!owner_restores_gen12_anv_context(device->physical)) {
++      anv_batch_write_reg(batch, GENX(CS_CHICKEN1), cc1) {
++         cc1.MediaAndGPGPUPreemptionControl = ThreadGroupPreemption;
++         cc1.MediaAndGPGPUPreemptionControlMask = 0x3;
++      }
+    }
+ 
+    state_system_mem_fence_address_emit(device, batch);
+@@ -515,15 +552,17 @@
+     * to command buffer level preemption to avoid rendering
+     * corruption.
+     */
+-   anv_batch_write_reg(batch, GENX(CS_CHICKEN1), cc1) {
++   if (!owner_restores_gen12_anv_context(pdevice)) {
++      anv_batch_write_reg(batch, GENX(CS_CHICKEN1), cc1) {
+ #if GFX_VERx10 < 200
+-      cc1.ReplayMode = MidcmdbufferPreemption;
+-      cc1.ReplayModeMask = true;
++         cc1.ReplayMode = MidcmdbufferPreemption;
++         cc1.ReplayModeMask = true;
+ #endif
+ #if GFX_VERx10 == 120
+-      cc1.DisablePreemptionandHighPriorityPausingdueto3DPRIMITIVECommand = true;
+-      cc1.DisablePreemptionandHighPriorityPausingdueto3DPRIMITIVECommandMask = true;
++         cc1.DisablePreemptionandHighPriorityPausingdueto3DPRIMITIVECommand = true;
++         cc1.DisablePreemptionandHighPriorityPausingdueto3DPRIMITIVECommandMask = true;
+ #endif
++      }
+    }
+ 
+ #if GFX_VER == 20
+@@ -540,38 +579,42 @@
+     * depth buffer is D16_UNORM. We've found the WA to help with more depth
+     * buffer configurations however, so we always disable it just to be safe.
+     */
+-   anv_batch_write_reg(batch, GENX(HIZ_CHICKEN), reg) {
+-      reg.HZDepthTestLEGEOptimizationDisable = true;
+-      reg.HZDepthTestLEGEOptimizationDisableMask = true;
++   if (!owner_restores_gen12_anv_context(pdevice)) {
++      anv_batch_write_reg(batch, GENX(HIZ_CHICKEN), reg) {
++         reg.HZDepthTestLEGEOptimizationDisable = true;
++         reg.HZDepthTestLEGEOptimizationDisableMask = true;
++      }
+    }
+ #endif
+ 
+ #if GFX_VER == 12
+-   anv_batch_write_reg(batch, GENX(FF_MODE2), reg) {
+-      /* On Alchemist, the FF_MODE2 docs for the GS timer say:
+-       *
+-       *    "The timer value must be set to 224."
+-       *
+-       * and Wa_16011163337 indicates this is the case for all Gfx12 parts,
+-       * and that this is necessary to avoid hanging the HS/DS units.  It
+-       * also clarifies that 224 is literally 0xE0 in the bits, not 7*32=224.
+-       *
+-       * The HS timer docs also have the same quote for Alchemist.  I am
+-       * unaware of a reason it needs to be set to 224 on Tigerlake, but
+-       * we do so for consistency if nothing else.
+-       *
+-       * For the TDS timer value, the docs say:
+-       *
+-       *    "For best performance, a value of 4 should be programmed."
+-       *
+-       * i915 also sets it this way on Tigerlake due to workarounds.
+-       *
+-       * The default VS timer appears to be 0, so we leave it at that.
+-       */
+-      reg.GSTimerValue  = 224;
+-      reg.HSTimerValue  = 224;
+-      reg.TDSTimerValue = 4;
+-      reg.VSTimerValue  = 0;
++   if (!owner_restores_gen12_anv_context(pdevice)) {
++      anv_batch_write_reg(batch, GENX(FF_MODE2), reg) {
++         /* On Alchemist, the FF_MODE2 docs for the GS timer say:
++          *
++          *    "The timer value must be set to 224."
++          *
++          * and Wa_16011163337 indicates this is the case for all Gfx12 parts,
++          * and that this is necessary to avoid hanging the HS/DS units.  It
++          * also clarifies that 224 is literally 0xE0 in the bits, not 7*32=224.
++          *
++          * The HS timer docs also have the same quote for Alchemist.  I am
++          * unaware of a reason it needs to be set to 224 on Tigerlake, but
++          * we do so for consistency if nothing else.
++          *
++          * For the TDS timer value, the docs say:
++          *
++          *    "For best performance, a value of 4 should be programmed."
++          *
++          * i915 also sets it this way on Tigerlake due to workarounds.
++          *
++          * The default VS timer appears to be 0, so we leave it at that.
++          */
++         reg.GSTimerValue  = 224;
++         reg.HSTimerValue  = 224;
++         reg.TDSTimerValue = 4;
++         reg.VSTimerValue  = 0;
++      }
+    }
+ #endif
+ 
+@@ -582,9 +625,11 @@
+     * We implement global disabling of the optimization here and we toggle it
+     * in anv_image_ccs_op().
+     */
+-   anv_batch_write_reg(batch, GENX(COMMON_SLICE_CHICKEN1), c1) {
+-      c1.RCCRHWOOptimizationDisable = true;
+-      c1.RCCRHWOOptimizationDisableMask = true;
++   if (!owner_restores_gen12_anv_context(pdevice)) {
++      anv_batch_write_reg(batch, GENX(COMMON_SLICE_CHICKEN1), c1) {
++         c1.RCCRHWOOptimizationDisable = true;
++         c1.RCCRHWOOptimizationDisableMask = true;
++      }
+    }
+ #endif
+ 
+@@ -597,9 +642,11 @@
+    /* Enable the new line drawing algorithm that produces higher quality
+     * lines.
+     */
+-   anv_batch_write_reg(batch, AA_LINE_QUALITY_REG, c3) {
+-      c3.AALineQualityFix = true;
+-      c3.AALineQualityFixMask = true;
++   if (!owner_restores_gen12_anv_context(pdevice)) {
++      anv_batch_write_reg(batch, AA_LINE_QUALITY_REG, c3) {
++         c3.AALineQualityFix = true;
++         c3.AALineQualityFixMask = true;
++      }
+    }
+ #endif
+ 
+@@ -668,14 +715,16 @@
+     *
+     * This is only safe on kernels with context isolation support.
+     */
+-   assert(pdevice->info.has_context_isolation);
+-   anv_batch_write_reg(batch, GENX(CS_DEBUG_MODE2), csdm2) {
+-      csdm2.CONSTANT_BUFFERAddressOffsetDisable = true;
+-      csdm2.CONSTANT_BUFFERAddressOffsetDisableMask = true;
++   if (!owner_restores_gen12_anv_context(pdevice)) {
++      assert(pdevice->info.has_context_isolation);
++      anv_batch_write_reg(batch, GENX(CS_DEBUG_MODE2), csdm2) {
++         csdm2.CONSTANT_BUFFERAddressOffsetDisable = true;
++         csdm2.CONSTANT_BUFFERAddressOffsetDisableMask = true;
+ #if GFX_VER == 9
+-      csdm2.DisableGatheratSetShader = true;
+-      csdm2.DisableGatheratSetShaderMask = true;
++         csdm2.DisableGatheratSetShader = true;
++         csdm2.DisableGatheratSetShaderMask = true;
+ #endif
++      }
+    }
+ 
+    init_common_queue_state(queue, batch);
+--- a/src/intel/vulkan/tests/anv_renkuos_discovery_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_discovery_test.c
+@@ -120,6 +120,31 @@
+    CHECK(!anv_renkuos_device_can_create_vulkan(
+       &info, all_operations & ~ANV_RENKUOS_BACKEND_VALIDATED_SUBMISSION));
+ 
++   /* Private/validated RCS mode is selected only by an exact, separate
++    * capability contract and does not claim timeline-sync support. */
++   info.capabilities = INTEL_RENDER_CAP_CPU_BUFFER_OBJECTS |
++                       INTEL_RENDER_CAP_VM_BIND |
++                       INTEL_RENDER_CAP_PRIVATE_RCS;
++   const uint32_t private_operations = all_operations &
++      ~ANV_RENKUOS_BACKEND_TIMELINE_SYNC;
++   CHECK(anv_renkuos_private_rcs_supported(&info));
++   CHECK(anv_renkuos_validated_rcs_supported(&info));
++   CHECK(anv_renkuos_device_can_create_vulkan(&info, private_operations));
++   info.capabilities |= INTEL_RENDER_CAP_QUEUE_SUBMIT;
++   CHECK(!anv_renkuos_private_rcs_supported(&info));
++   CHECK(!anv_renkuos_device_can_create_vulkan(&info, private_operations));
++
++   info.capabilities = INTEL_RENDER_CAP_CPU_BUFFER_OBJECTS |
++                       INTEL_RENDER_CAP_VM_BIND |
++                       INTEL_RENDER_CAP_QUEUE_SUBMIT |
++                       INTEL_RENDER_CAP_VALIDATED_RCS;
++   CHECK(!anv_renkuos_private_rcs_supported(&info));
++   CHECK(anv_renkuos_validated_rcs_supported(&info));
++   CHECK(anv_renkuos_device_can_create_vulkan(&info, private_operations));
++   info.engine_mask |= INTEL_RENDER_ENGINE_COPY;
++   CHECK(!anv_renkuos_validated_rcs_supported(&info));
++   CHECK(!anv_renkuos_device_can_create_vulkan(&info, private_operations));
++
+    /* The current kernel/backend capability set must not invoke construction. */
+    struct anv_instance instance = { 0 };
+    struct vk_physical_device physical_device = { 0 };
+--- a/src/intel/vulkan/tests/anv_renkuos_backend_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+@@ -309,7 +309,7 @@
+    ASSERT(queue_request.struct_size == sizeof(queue_request));
+    ASSERT(queue_request.abi_version == INTEL_RENDER_ABI_VERSION_1);
+    ASSERT(queue_request.flags == 0);
+-   ASSERT(queue_request.reserved == 0);
++   ASSERT(queue_request.failure_stage == 0);
+    ASSERT(queue_request.queue_handle == 7);
+    ASSERT(queue_request.command_buffer_handle == 11);
+    ASSERT(queue_request.command_offset == 4096);
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -428,6 +428,12 @@
+     )
+   endif
+ 
++  anv_renkuos_test_deps = []
++  if host_machine.system() == 'haiku'
++    # The native WSI overlay references libbe classes from its presenter.
++    anv_renkuos_test_deps += [cpp.find_library('be')]
++  endif
++
+   test(
+     'anv_tests',
+     executable(
+@@ -440,7 +446,7 @@
+         idep_gtest, dep_libdrm, dep_thread, dep_m, dep_valgrind,
+         idep_vulkan_util, idep_vulkan_wsi_headers,
+         idep_vulkan_runtime, idep_intel_driver_ds, idep_intel_dev,
+-        anv_deps,
++        anv_deps, anv_renkuos_test_deps,
+       ],
+       include_directories : [
+         inc_include, inc_src, inc_intel, inc_compiler, inc_nir

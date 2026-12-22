@@ -1,0 +1,113 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+apply_script="$root/build/scripts/apply_mesa_anv_patches"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/mesa-anv-patch-series.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+source="$tmp/mesa"
+patches="$tmp/patches"
+mkdir -p "$source/src/intel/vulkan" "$patches"
+printf '26.3.0\n' > "$source/VERSION"
+printf '#define BEFORE 0\n#define PATCH_LEVEL 0\n#define AFTER 0\n' \
+	> "$source/src/patch_level.h"
+
+cat > "$patches/0001-first.patch" <<'PATCH'
+diff --git a/src/patch_level.h b/src/patch_level.h
+--- a/src/patch_level.h
++++ b/src/patch_level.h
+@@ -1,0 +2,1 @@
++#define ORDER_MARKER 1
+PATCH
+
+cat > "$patches/0002-second.patch" <<'PATCH'
+diff --git a/src/patch_level.h b/src/patch_level.h
+--- a/src/patch_level.h
++++ b/src/patch_level.h
+@@ -1 +1 @@
+-#define BEFORE 0
++#define BEFORE 1
+@@ -2 +2 @@
+-#define ORDER_MARKER 1
++#define ORDER_MARKER 2
+diff --git a/src/intel/vulkan/anv_renkuos_discovery.c b/src/intel/vulkan/anv_renkuos_discovery.c
+new file mode 100644
+--- /dev/null
++++ b/src/intel/vulkan/anv_renkuos_discovery.c
+@@ -0,0 +1 @@
++/* applied-series marker */
+PATCH
+
+(cd "$tmp" && "$apply_script" mesa patches)
+cat > "$tmp/expected.h" <<'EOF'
+#define BEFORE 1
+#define ORDER_MARKER 2
+#define PATCH_LEVEL 0
+#define AFTER 0
+EOF
+if ! cmp -s "$tmp/expected.h" "$source/src/patch_level.h"; then
+	cat -n "$source/src/patch_level.h" >&2
+	exit 1
+fi
+
+if "$apply_script" "$source" "$patches" >/dev/null 2>&1; then
+	echo "patch application unexpectedly accepted an already-patched source" >&2
+	exit 1
+fi
+cmp "$tmp/expected.h" "$source/src/patch_level.h"
+
+series_dir="$root/3rdparty/mesa/patches/mesa-26.3.0"
+overlay_patch="$series_dir/0053-wsi-renkuos-native-presentation-overlay.patch"
+capture_patch="$series_dir/0064-anv-renkuos-capture-uploaded-shader-code.patch"
+tar_error_patch="$series_dir/0065-anv-mda-propagate-tar-write-errors.patch"
+private_gate_patch="$series_dir/0066-anv-renkuos-private-rcs-gating.patch"
+output_dir_patch="$series_dir/0067-mda-fail-closed-explicit-output-dir.patch"
+upload_only_patch="$series_dir/0068-anv-opt-in-raw-upload-only-capture.patch"
+upload_only_test="$root/build/scripts/tests/test_apply_mesa_anv_upload_only_patch"
+[[ -f "$overlay_patch" ]]
+[[ -f "$capture_patch" ]]
+[[ -f "$tar_error_patch" ]]
+[[ -f "$private_gate_patch" ]]
+[[ -f "$output_dir_patch" ]]
+[[ -f "$upload_only_patch" ]]
+[[ -x "$upload_only_test" ]]
+transport_patch="$series_dir/0069-anv-restore-private-render-transport.patch"
+[[ -f "$series_dir/0070-anv-capture-blorp-internal-shader-uploads.patch" ]]
+[[ -f "$series_dir/0071-renkuos-bounded-present-timing.patch" ]]
+series=("$series_dir"/[0-9][0-9][0-9][0-9]-*.patch)
+[[ ${#series[@]} -eq 59 ]]
+[[ ${series[47]} == "$series_dir/0072-renkuos-retrace-publication.patch" ]]
+[[ ${series[48]} == "$series_dir/0073-anv-trace-rejected-batch-count.patch" ]]
+[[ ${series[49]} == "$series_dir/0074-anv-linear-primary.patch" ]]
+[[ ${series[50]} == "$series_dir/0075-anv-transfer-trace.patch" ]]
+[[ ${series[51]} == "$series_dir/0076-anv-frame-state.patch" ]]
+[[ ${series[52]} == "$series_dir/0077-anv-mesh-state.patch" ]]
+[[ ${series[53]} == "$series_dir/0080-anv-submission-diagnostics.patch" ]]
+[[ ${series[54]} == "$series_dir/0081-anv-bounded-primary.patch" ]]
+[[ ${series[55]} == "$series_dir/0082-anv-vertex-constant-select.patch" ]]
+[[ ${series[56]} == "$series_dir/0083-anv-dword-pairs.patch" ]]
+[[ ${series[57]} == "$series_dir/0084-wsi-bounded-frame-extents.patch" ]]
+[[ ${series[58]} == "$series_dir/0085-anv-frame-attachment-tiling.patch" ]]
+[[ -f "$transport_patch" && "$upload_only_patch" < "$transport_patch" ]]
+[[ $(basename "$overlay_patch") < 0054-anv-renkuos-emit-private-blorp-drawing-rectangle.patch ]]
+[[ $(basename "$capture_patch") < $(basename "$tar_error_patch") ]]
+[[ $(basename "$tar_error_patch") < $(basename "$private_gate_patch") ]]
+[[ $(basename "$private_gate_patch") < $(basename "$output_dir_patch") ]]
+[[ $(basename "$output_dir_patch") < $(basename "$upload_only_patch") ]]
+grep -Fq 'patches=("$patch_dir"/[0-9][0-9][0-9][0-9]-*.patch)' "$apply_script"
+grep -Fq 'export LC_ALL=C' "$apply_script"
+
+wrong_version="$tmp/wrong-version"
+mkdir -p "$wrong_version/src"
+printf '26.2.0\n' > "$wrong_version/VERSION"
+printf '#define PATCH_LEVEL 0\n' > "$wrong_version/src/patch_level.h"
+if "$apply_script" "$wrong_version" "$patches" >/dev/null 2>&1; then
+	echo "patch application unexpectedly accepted a mismatched Mesa version" >&2
+	exit 1
+fi
+grep -Fxq '#define PATCH_LEVEL 0' "$wrong_version/src/patch_level.h"
+
+echo "Mesa ANV patch series ordering and source-version checks passed"

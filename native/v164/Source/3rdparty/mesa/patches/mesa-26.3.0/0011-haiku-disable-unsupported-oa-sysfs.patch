@@ -1,0 +1,40 @@
+--- a/src/intel/perf/intel_perf.c
++++ b/src/intel/perf/intel_perf.c
+@@ -145,6 +145,12 @@
+ static bool
+ get_sysfs_dev_dir(struct intel_perf_config *perf, int fd)
+ {
++#if defined(HAVE_HAIKU_PLATFORM)
++   /* RenkuOS has no Linux DRM sysfs device path. */
++   perf->sysfs_dev_dir[0] = '\0';
++   (void)fd;
++   return false;
++#else
+    struct stat sb;
+    int min, maj;
+    DIR *drmdir;
+@@ -205,6 +211,7 @@
+        maj, min);
+ 
+    return false;
++#endif
+ }
+ 
+ static bool
+@@ -841,9 +848,15 @@
+                      const struct intel_device_info *devinfo,
+                      bool use_register_snapshots)
+ {
+-   perf_register_oa_queries_t oa_register = get_register_queries_function(devinfo);
++   perf_register_oa_queries_t oa_register;
+    bool oa_metrics_available = false;
+ 
++   /* The RenkuOS backend does not expose the i915/Xe OA stream interface. */
++   if (devinfo->kmd_type == INTEL_KMD_TYPE_RENKUOS)
++      return false;
++
++   oa_register = get_register_queries_function(devinfo);
++
+    /* TODO: Support performance metrics */
+    if (devinfo->is_virtio)
+       return false;

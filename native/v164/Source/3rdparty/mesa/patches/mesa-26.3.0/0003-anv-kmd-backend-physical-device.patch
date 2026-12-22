@@ -1,0 +1,132 @@
+--- a/src/intel/vulkan/anv_kmd_backend.c
++++ b/src/intel/vulkan/anv_kmd_backend.c
+@@ -45,6 +45,8 @@
+ anv_kmd_backend_is_complete(const struct anv_kmd_backend *backend)
+ {
+    return backend != NULL &&
++          backend->physical_device_get_parameters != NULL &&
++          backend->physical_device_init_memory_types != NULL &&
+           backend->device_setup_context_or_vm != NULL &&
+           backend->device_destroy_context_or_vm != NULL &&
+           backend->device_check_status != NULL &&
+--- a/src/intel/vulkan/anv_kmd_backend.h
++++ b/src/intel/vulkan/anv_kmd_backend.h
+@@ -36,6 +36,7 @@
+ enum anv_bo_alloc_flags;
+ struct anv_cmd_buffer;
+ struct anv_device;
++struct anv_physical_device;
+ struct anv_queue;
+ struct anv_query_pool;
+ struct intel_pagefault_buffer;
+@@ -76,6 +77,11 @@
+ };
+ 
+ struct anv_kmd_backend {
++   VkResult (*physical_device_get_parameters)(
++      struct anv_physical_device *device);
++   VkResult (*physical_device_init_memory_types)(
++      struct anv_physical_device *device);
++
+    /* Device and queue lifecycle operations used by every backend. */
+    VkResult (*device_setup_context_or_vm)(struct anv_device *device,
+                                           const VkDeviceCreateInfo *create_info,
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -2639,15 +2639,7 @@
+       };
+    }
+ 
+-   switch (device->info.kmd_type) {
+-   case INTEL_KMD_TYPE_XE:
+-      result = anv_xe_physical_device_init_memory_types(device);
+-      break;
+-   case INTEL_KMD_TYPE_I915:
+-   default:
+-      result = anv_i915_physical_device_init_memory_types(device);
+-      break;
+-   }
++   result = device->kmd_backend->physical_device_init_memory_types(device);
+ 
+    if (device->has_protected_contexts) {
+       /* Add a memory type for protected buffers, local and not host
+@@ -2992,15 +2984,7 @@
+ static VkResult
+ anv_physical_device_get_parameters(struct anv_physical_device *device)
+ {
+-   switch (device->info.kmd_type) {
+-   case INTEL_KMD_TYPE_I915:
+-      return anv_i915_physical_device_get_parameters(device);
+-   case INTEL_KMD_TYPE_XE:
+-      return anv_xe_physical_device_get_parameters(device);
+-   default:
+-      UNREACHABLE("Missing");
+-      return VK_ERROR_UNKNOWN;
+-   }
++   return device->kmd_backend->physical_device_get_parameters(device);
+ }
+ 
+ VkResult
+@@ -3105,6 +3089,11 @@
+    snprintf(device->path, ARRAY_SIZE(device->path), "%s", path);
+ 
+    device->info = devinfo;
++   device->kmd_backend = anv_kmd_backend_get(device->info.kmd_type);
++   if (!anv_kmd_backend_is_complete(device->kmd_backend)) {
++      result = vk_error(instance, VK_ERROR_INCOMPATIBLE_DRIVER);
++      goto fail_base;
++   }
+ 
+    device->local_fd = fd;
+    result = anv_physical_device_get_parameters(device);
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -1480,6 +1480,7 @@
+     struct anv_instance *                       instance;
+     char                                        path[20];
+     struct intel_device_info                      info;
++    const struct anv_kmd_backend *              kmd_backend;
+ 
+     struct brw_compiler *                       compiler;
+     struct isl_device                           isl_dev;
+--- a/src/intel/vulkan/i915/anv_kmd_backend.c
++++ b/src/intel/vulkan/i915/anv_kmd_backend.c
+@@ -350,6 +350,10 @@
+ anv_i915_kmd_backend_get(void)
+ {
+    static const struct anv_kmd_backend i915_backend = {
++      .physical_device_get_parameters =
++         anv_i915_physical_device_get_parameters,
++      .physical_device_init_memory_types =
++         anv_i915_physical_device_init_memory_types,
+       .device_setup_context_or_vm = anv_i915_device_setup_context,
+       .device_destroy_context_or_vm = anv_i915_device_destroy_context_or_vm,
+       .device_check_status = anv_i915_device_check_status,
+--- a/src/intel/vulkan/tests/anv_kmd_backend_lifecycle_test.c
++++ b/src/intel/vulkan/tests/anv_kmd_backend_lifecycle_test.c
+@@ -20,4 +20,12 @@
+    ASSERT(anv_kmd_backend_is_complete(i915));
+    ASSERT(anv_kmd_backend_is_complete(xe));
+    ASSERT(!anv_kmd_backend_is_complete(NULL));
++
++   struct anv_kmd_backend incomplete = *i915;
++   incomplete.physical_device_get_parameters = NULL;
++   ASSERT(!anv_kmd_backend_is_complete(&incomplete));
++
++   incomplete = *i915;
++   incomplete.physical_device_init_memory_types = NULL;
++   ASSERT(!anv_kmd_backend_is_complete(&incomplete));
+ }
+--- a/src/intel/vulkan/xe/anv_kmd_backend.c
++++ b/src/intel/vulkan/xe/anv_kmd_backend.c
+@@ -455,6 +455,10 @@
+ anv_xe_kmd_backend_get(void)
+ {
+    static const struct anv_kmd_backend xe_backend = {
++      .physical_device_get_parameters =
++         anv_xe_physical_device_get_parameters,
++      .physical_device_init_memory_types =
++         anv_xe_physical_device_init_memory_types,
+       .device_setup_context_or_vm = xe_device_setup_context_or_vm,
+       .device_destroy_context_or_vm = anv_xe_device_destroy_vm,
+       .device_check_status = anv_xe_device_check_status,

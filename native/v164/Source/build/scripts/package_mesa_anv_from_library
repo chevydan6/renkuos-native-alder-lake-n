@@ -1,0 +1,61 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+usage() {
+	echo "Usage: $0 <libvulkan_intel.so> <output.hpkg> [package-tool]" >&2
+	exit 2
+}
+
+[[ $# -ge 2 && $# -le 3 ]] || usage
+
+library=$(realpath "$1")
+output=$(realpath -m "$2")
+package_tool=${3:-${HAIKU_PACKAGE_TOOL:-package}}
+root=$(cd "$(dirname "$0")/../.." && pwd)
+check_patch_level="$root/build/scripts/check_mesa_anv_patch_level"
+write_build_note="$root/build/scripts/write_mesa_anv_build_note.py"
+
+[[ -f "$library" ]] || { echo "Missing ANV library: $library" >&2; exit 1; }
+"$check_patch_level" "$library"
+command -v "$package_tool" >/dev/null || {
+	echo "Can't find package tool: $package_tool" >&2
+	exit 1
+}
+
+mkdir -p "$(dirname "$output")"
+contents=$(mktemp -d "${TMPDIR:-/tmp}/mesa-anv-package.XXXXXX")
+trap 'rm -rf "$contents"' EXIT
+
+mkdir -p "$contents/lib" "$contents/data/vulkan/icd.d"
+cp -p "$library" "$contents/lib/libvulkan_intel.so"
+"$check_patch_level" "$contents/lib/libvulkan_intel.so"
+if ! cmp -s "$library" "$contents/lib/libvulkan_intel.so"; then
+	echo "Staged ANV library differs from the validated input: $library" >&2
+	exit 1
+fi
+cp -p "$root/3rdparty/mesa/packaging/intel_icd.x86_64.json" \
+	"$contents/data/vulkan/icd.d/intel_icd.x86_64.json"
+
+# Use a fixed package epoch by default so output does not depend on filesystem
+# timestamps; callers can override it with the standard SOURCE_DATE_EPOCH variable.
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1794652072}"
+
+"$package_tool" create -9 \
+	-i "$root/src/data/package_infos/any/mesa_anv" \
+	-C "$contents" "$output"
+
+if ! cmp -s "$library" "$contents/lib/libvulkan_intel.so"; then
+	echo "Package tool modified the staged ANV library after validation" >&2
+	exit 1
+fi
+
+source_args=()
+if [[ -n ${MESA_SOURCE_ARCHIVE:-} ]]; then
+	source_args+=(--source-archive "$MESA_SOURCE_ARCHIVE")
+fi
+python3 "$write_build_note" \
+	--library "$library" --package "$output" \
+	--package-tool "$package_tool" \
+	--output "$output.build-note.json" "${source_args[@]}"

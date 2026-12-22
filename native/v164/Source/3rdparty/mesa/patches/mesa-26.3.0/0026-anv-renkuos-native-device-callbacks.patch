@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RenkuOS Mesa Integration <mesa@renkuos.invalid>
+Date: Sat, 28 Nov 2026 00:00:00 +0900
+Subject: [PATCH] anv: add RenkuOS physical and device lifecycle callbacks
+
+Populate the RenkuOS KMD backend's physical-device and logical-device
+callbacks using Mesa's Haiku system-memory queries and the existing private
+render-session ABI. Keep queue and synchronization capabilities gated.
+
+---
+--- a/src/intel/vulkan/anv_kmd_backend.h
++++ b/src/intel/vulkan/anv_kmd_backend.h
+@@ -49,6 +49,11 @@
+ 
+ const struct vk_sync_type *anv_renkuos_host_sync_type(void);
+ const struct vk_sync_type *anv_renkuos_timeline_point_sync_type(void);
++bool anv_renkuos_init_uma_memory(struct intel_device_info *info,
++                                 uint64_t total_memory,
++                                 uint64_t available_memory);
++VkResult anv_renkuos_physical_device_init_memory_types(
++   struct anv_physical_device *device);
+ VkResult anv_renkuos_consume_binary_waits(
+    struct vk_device *device, uint32_t wait_count,
+    const struct vk_sync_wait *waits, uint32_t signal_count,
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -151,6 +151,145 @@
+    return VK_ERROR_DEVICE_LOST;
+ }
+ 
++bool
++anv_renkuos_init_uma_memory(struct intel_device_info *info,
++                            uint64_t total_memory,
++                            uint64_t available_memory)
++{
++   if (info == NULL || info->kmd_type != INTEL_KMD_TYPE_RENKUOS ||
++       info->ver < 12 || !info->has_llc || info->has_local_mem ||
++       total_memory == 0)
++      return false;
++
++   /* The RenkuOS VM ABI and ANV's Gen12 VA allocator both use the N100's
++    * 48-bit PPGTT address space. This is the address limit, not a claim about
++    * physical memory size or BAR aperture.
++    */
++   info->gtt_size = UINT64_C(1) << 48;
++   info->mem.use_class_instance = false;
++   info->mem.sram.mem.klass = 0;
++   info->mem.sram.mem.instance = 0;
++   info->mem.sram.mappable.size = total_memory;
++   info->mem.sram.mappable.free = MIN2(available_memory, total_memory);
++   info->mem.sram.unmappable = (struct intel_device_info_mem_region) { 0 };
++   info->mem.vram = (struct intel_device_info_ram_desc) { 0 };
++   return true;
++}
++
++static VkResult
++renkuos_physical_device_get_parameters(struct anv_physical_device *device)
++{
++   if (device == NULL)
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++
++   if (!intel_device_info_compute_system_memory(&device->info, false) ||
++       !anv_renkuos_init_uma_memory(
++          &device->info, device->info.mem.sram.mappable.size,
++          device->info.mem.sram.mappable.free))
++      return vk_errorf(device, VK_ERROR_INCOMPATIBLE_DRIVER,
++                       "RenkuOS requires UMA system-memory information");
++
++   /* RenderDevice exposes no priority or independent context controls. Queue
++    * creation is limited to the one render queue owned by this client session.
++    */
++   device->max_context_priority = VK_QUEUE_GLOBAL_PRIORITY_LOW;
++   device->has_vm_control = false;
++   return VK_SUCCESS;
++}
++
++VkResult
++anv_renkuos_physical_device_init_memory_types(
++   struct anv_physical_device *device)
++{
++   if (device == NULL)
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++   if (!device->info.has_llc ||
++       device->info.has_local_mem ||
++       device->info.mem.sram.mappable.size == 0 ||
++       device->info.mem.vram.mappable.size != 0 ||
++       device->info.mem.vram.unmappable.size != 0)
++      return vk_errorf(device, VK_ERROR_INCOMPATIBLE_DRIVER,
++                       "RenkuOS ANV requires an LLC coherent UMA device");
++
++   device->memory.type_count = 1;
++   device->memory.types[0] = (struct anv_memory_type) {
++      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
++      .heapIndex = 0,
++   };
++   return VK_SUCCESS;
++}
++
++static VkResult
++renkuos_device_setup_context_or_vm(struct anv_device *device,
++                                   const VkDeviceCreateInfo *create_info,
++                                   uint32_t num_queues)
++{
++   if (device == NULL || create_info == NULL || device->fd < 0 ||
++       device->info->kmd_type != INTEL_KMD_TYPE_RENKUOS ||
++       num_queues != 1 || create_info->queueCreateInfoCount != 1 ||
++       create_info->pQueueCreateInfos == NULL ||
++       create_info->pQueueCreateInfos[0].queueFamilyIndex != 0 ||
++       create_info->pQueueCreateInfos[0].queueCount != 1)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   /* Opening the render-device node creates the owner-scoped buffer session
++    * and its software PPGTT. Verify that this session exposes CPU BOs and VM
++    * binding; queue creation remains a separate operation in anv_queue_init.
++    */
++   struct intel_render_device_info request = {
++      .struct_size = sizeof(request),
++      .abi_version = INTEL_RENDER_ABI_VERSION_1,
++   };
++   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_QUERY_DEVICE,
++                           &request, sizeof(request));
++   if (status != B_OK)
++      return renkuos_status_to_vk_result(status);
++
++   const uint32_t required = INTEL_RENDER_CAP_CPU_BUFFER_OBJECTS |
++                             INTEL_RENDER_CAP_VM_BIND;
++   if (request.struct_size < sizeof(request) ||
++       request.abi_version != INTEL_RENDER_ABI_VERSION_1 ||
++       request.vendor_id != 0x8086 ||
++       request.device_id != INTEL_RENDER_N100_DEVICE_ID ||
++       request.graphics_generation != 12 ||
++       (request.capabilities & required) != required)
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++
++   return VK_SUCCESS;
++}
++
++static bool
++renkuos_device_destroy_context_or_vm(struct anv_device *device)
++{
++   if (device == NULL || (device->queue_count != 0 && device->queues == NULL))
++      return false;
++
++   /* The client session owns the VM; closing device->fd releases it after
++    * this callback. Per-queue handles must already have been destroyed.
++    */
++   for (uint32_t i = 0; i < device->queue_count; i++) {
++      if (device->queues[i].renkuos_queue_handle != 0)
++         return false;
++   }
++   return true;
++}
++
++static VkResult
++renkuos_device_check_status(struct vk_device *vk_device)
++{
++   if (vk_device == NULL || vk_device_is_lost(vk_device))
++      return VK_ERROR_DEVICE_LOST;
++
++   /* RenkuOS submissions are synchronous. A successful submit result is
++    * required by the private queue ABI to include completion and retirement;
++    * per-submit failures are latched by Mesa's queue/device-lost path.
++    */
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ renkuos_queue_wait(struct anv_device *device, uint32_t wait_count,
+                    const struct vk_sync_wait *waits)
+@@ -657,6 +796,13 @@
+ anv_renkuos_kmd_backend_get(void)
+ {
+    static const struct anv_kmd_backend backend = {
++      .physical_device_get_parameters =
++         renkuos_physical_device_get_parameters,
++      .physical_device_init_memory_types =
++         anv_renkuos_physical_device_init_memory_types,
++      .device_setup_context_or_vm = renkuos_device_setup_context_or_vm,
++      .device_destroy_context_or_vm = renkuos_device_destroy_context_or_vm,
++      .device_check_status = renkuos_device_check_status,
+       .queue_create_engine = renkuos_queue_create_engine,
+       .queue_destroy_engine = renkuos_queue_destroy_engine,
+       .gem_create = renkuos_gem_create,
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -936,7 +936,12 @@
+ #endif
+    device->vk.command_buffer_ops = &anv_cmd_buffer_ops;
+ 
+-   if (physical_device->info.is_virtio)
++   if (physical_device->info.kmd_type == INTEL_KMD_TYPE_RENKUOS) {
++      /* RenkuOS uses native CPU vk_sync operations. It has no DRM syncobj
++       * provider, and the supported sync types expose no external handles.
++       */
++      device->vk.sync = NULL;
++   } else if (physical_device->info.is_virtio)
+       device->vk.sync = intel_virtio_sync_provider(device->fd);
+    else
+       vk_device_set_drm_fd(&device->vk, device->fd);
+--- a/src/intel/vulkan/tests/anv_renkuos_backend_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+@@ -29,7 +29,11 @@
+    ASSERT(backend->gem_close != NULL);
+    ASSERT(backend->gem_mmap != NULL);
+    ASSERT(backend->bo_alloc_flags_to_bo_flags != NULL);
+-   ASSERT(backend->device_setup_context_or_vm == NULL);
++   ASSERT(backend->physical_device_get_parameters != NULL);
++   ASSERT(backend->physical_device_init_memory_types != NULL);
++   ASSERT(backend->device_setup_context_or_vm != NULL);
++   ASSERT(backend->device_destroy_context_or_vm != NULL);
++   ASSERT(backend->device_check_status != NULL);
+    ASSERT(backend->vm_bind != NULL);
+    ASSERT(backend->vm_bind_bo != NULL);
+    ASSERT(backend->vm_unbind_bo != NULL);
+@@ -37,10 +41,56 @@
+    ASSERT(backend->queue_destroy_engine != NULL);
+    ASSERT(backend->queue_exec_locked != NULL);
+    ASSERT(backend->queue_exec_async != NULL);
+-   ASSERT(!anv_kmd_backend_is_complete(backend));
++   ASSERT(anv_kmd_backend_is_complete(backend));
+    ASSERT(anv_renkuos_backend_operation_mask() ==
+           (ANV_RENKUOS_BACKEND_OBJECTS | ANV_RENKUOS_BACKEND_VM));
+ 
++   struct intel_render_device_info device_info = {
++      .struct_size = sizeof(device_info),
++      .abi_version = INTEL_RENDER_ABI_VERSION_1,
++      .vendor_id = 0x8086,
++      .device_id = INTEL_RENDER_N100_DEVICE_ID,
++      .graphics_generation = 12,
++      .capabilities = INTEL_RENDER_CAP_BUFFER_OBJECTS |
++                      INTEL_RENDER_CAP_VM_BIND |
++                      INTEL_RENDER_CAP_QUEUE_SUBMIT |
++                      INTEL_RENDER_CAP_SYNCHRONIZATION,
++      .engine_mask = INTEL_RENDER_ENGINE_RENDER,
++   };
++   ASSERT(!anv_renkuos_device_can_create_vulkan(
++      &device_info, anv_renkuos_backend_operation_mask()));
++
++   struct intel_device_info intel_info = {
++      .kmd_type = INTEL_KMD_TYPE_RENKUOS,
++      .ver = 12,
++      .has_llc = true,
++   };
++   ASSERT(anv_renkuos_init_uma_memory(&intel_info, UINT64_C(16) << 30,
++                                     UINT64_C(6) << 30));
++   ASSERT(intel_info.gtt_size == (UINT64_C(1) << 48));
++   ASSERT(intel_info.mem.sram.mappable.size == (UINT64_C(16) << 30));
++   ASSERT(intel_info.mem.sram.mappable.free == (UINT64_C(6) << 30));
++   ASSERT(intel_info.mem.vram.mappable.size == 0);
++
++   struct anv_physical_device physical_device = { .info = intel_info };
++   ASSERT(backend->physical_device_init_memory_types(&physical_device) ==
++          VK_SUCCESS);
++   ASSERT(physical_device.memory.type_count == 1);
++   ASSERT(physical_device.memory.types[0].heapIndex == 0);
++   ASSERT(physical_device.memory.types[0].propertyFlags ==
++          (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++           VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
++
++   intel_info.has_llc = false;
++   ASSERT(!anv_renkuos_init_uma_memory(&intel_info, UINT64_C(16) << 30,
++                                      UINT64_C(6) << 30));
++   intel_info.has_llc = true;
++   intel_info.has_local_mem = true;
++   ASSERT(!anv_renkuos_init_uma_memory(&intel_info, UINT64_C(16) << 30,
++                                      UINT64_C(6) << 30));
++
+    struct vk_sync_type binary_type = {
+       .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_CPU_WAIT |
+                   VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_CPU_SIGNAL,
+--- a/src/intel/vulkan/tests/anv_kmd_backend_lifecycle_test.c
++++ b/src/intel/vulkan/tests/anv_kmd_backend_lifecycle_test.c
+@@ -16,8 +16,11 @@
+    ASSERT(anv_kmd_backend_get(INTEL_KMD_TYPE_I915) == NULL);
+    ASSERT(anv_kmd_backend_get(INTEL_KMD_TYPE_XE) == NULL);
+    ASSERT(renkuos != NULL);
+-   ASSERT(!anv_kmd_backend_is_complete(renkuos));
++   ASSERT(anv_kmd_backend_is_complete(renkuos));
+    ASSERT(!anv_kmd_backend_is_complete(NULL));
++   struct anv_kmd_backend renkuos_incomplete = *renkuos;
++   renkuos_incomplete.device_check_status = NULL;
++   ASSERT(!anv_kmd_backend_is_complete(&renkuos_incomplete));
+    return;
+ #endif
+ 
+diff --git a/src/intel/vulkan/tests/anv_renkuos_backend_test.c b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+--- a/src/intel/vulkan/tests/anv_renkuos_backend_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+@@ -61,0 +62,45 @@
++   struct intel_render_device_info session = {
++      .struct_size = sizeof(session),
++      .abi_version = INTEL_RENDER_ABI_VERSION_1,
++      .vendor_id = 0x8086,
++      .device_id = INTEL_RENDER_N100_DEVICE_ID,
++      .graphics_generation = 12,
++      .capabilities = INTEL_RENDER_CAP_CPU_BUFFER_OBJECTS |
++                      INTEL_RENDER_CAP_BUFFER_OBJECTS |
++                      INTEL_RENDER_CAP_VM_BIND |
++                      INTEL_RENDER_CAP_QUEUE_SUBMIT |
++                      INTEL_RENDER_CAP_SYNCHRONIZATION |
++                      INTEL_RENDER_CAP_RCS_CONTEXT_ISOLATION,
++      .engine_mask = INTEL_RENDER_ENGINE_RENDER,
++   };
++   ASSERT(anv_renkuos_device_session_is_supported(&session));
++
++   const uint32_t session_caps[] = {
++      INTEL_RENDER_CAP_CPU_BUFFER_OBJECTS,
++      INTEL_RENDER_CAP_BUFFER_OBJECTS,
++      INTEL_RENDER_CAP_VM_BIND,
++      INTEL_RENDER_CAP_QUEUE_SUBMIT,
++      INTEL_RENDER_CAP_SYNCHRONIZATION,
++      INTEL_RENDER_CAP_RCS_CONTEXT_ISOLATION,
++   };
++   for (uint32_t i = 0; i < ARRAY_SIZE(session_caps); i++) {
++      struct intel_render_device_info incomplete = session;
++      incomplete.capabilities &= ~session_caps[i];
++      ASSERT(!anv_renkuos_device_session_is_supported(&incomplete));
++   }
++
++   struct intel_render_device_info malformed = session;
++   malformed.engine_mask = INTEL_RENDER_ENGINE_COPY;
++   ASSERT(!anv_renkuos_device_session_is_supported(&malformed));
++   malformed = session;
++   malformed.reserved[0] = 1;
++   ASSERT(!anv_renkuos_device_session_is_supported(&malformed));
++   malformed = session;
++   malformed.struct_size--;
++   ASSERT(!anv_renkuos_device_session_is_supported(&malformed));
++   malformed = session;
++   malformed.abi_version++;
++   ASSERT(!anv_renkuos_device_session_is_supported(&malformed));
++   malformed = session;
++   malformed.device_id++;
++   ASSERT(!anv_renkuos_device_session_is_supported(&malformed));
+diff --git a/src/intel/vulkan/anv_kmd_backend.h b/src/intel/vulkan/anv_kmd_backend.h
+--- a/src/intel/vulkan/anv_kmd_backend.h
++++ b/src/intel/vulkan/anv_kmd_backend.h
+@@ -48,0 +49 @@
++struct intel_render_device_info;
+@@ -51,0 +53,2 @@
++bool anv_renkuos_device_session_is_supported(
++   const struct intel_render_device_info *info);
+diff --git a/src/intel/vulkan/renkuos/anv_kmd_backend.c b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -151,0 +152,30 @@
++}
++
++bool
++anv_renkuos_device_session_is_supported(
++   const struct intel_render_device_info *info)
++{
++   const uint32_t required_capabilities =
++      INTEL_RENDER_CAP_CPU_BUFFER_OBJECTS |
++      INTEL_RENDER_CAP_BUFFER_OBJECTS |
++      INTEL_RENDER_CAP_VM_BIND |
++      INTEL_RENDER_CAP_QUEUE_SUBMIT |
++      INTEL_RENDER_CAP_SYNCHRONIZATION |
++      INTEL_RENDER_CAP_RCS_CONTEXT_ISOLATION;
++
++   if (info == NULL ||
++       info->struct_size < sizeof(*info) ||
++       info->abi_version != INTEL_RENDER_ABI_VERSION_1 ||
++       info->vendor_id != 0x8086 ||
++       info->device_id != INTEL_RENDER_N100_DEVICE_ID ||
++       info->graphics_generation != 12 ||
++       (info->capabilities & required_capabilities) != required_capabilities ||
++       (info->engine_mask & INTEL_RENDER_ENGINE_RENDER) == 0)
++      return false;
++
++   for (unsigned i = 0; i < ARRAY_SIZE(info->reserved); i++) {
++      if (info->reserved[i] != 0)
++         return false;
++   }
++
++   return true;
+@@ -258,0 +289,3 @@
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++
++   if (!anv_renkuos_device_session_is_supported(&request))

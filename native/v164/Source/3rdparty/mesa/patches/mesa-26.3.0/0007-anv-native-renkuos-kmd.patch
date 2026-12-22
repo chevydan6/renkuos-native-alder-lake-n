@@ -1,0 +1,364 @@
+diff --git a/src/intel/dev/intel_kmd.h b/src/intel/dev/intel_kmd.h
+--- a/src/intel/dev/intel_kmd.h
++++ b/src/intel/dev/intel_kmd.h
+@@ -31,6 +31,7 @@
+    INTEL_KMD_TYPE_INVALID = 0,
+    INTEL_KMD_TYPE_I915,
+    INTEL_KMD_TYPE_XE,
++   INTEL_KMD_TYPE_RENKUOS, /* Native RenkuOS Intel render-device ABI */
+    INTEL_KMD_TYPE_STUB, /* Only used by ANV to run tests */
+    INTEL_KMD_TYPE_LAST
+ };
+diff --git a/src/intel/vulkan/anv_kmd_backend.h b/src/intel/vulkan/anv_kmd_backend.h
+--- a/src/intel/vulkan/anv_kmd_backend.h
++++ b/src/intel/vulkan/anv_kmd_backend.h
+@@ -167,3 +167,6 @@
+ const struct anv_kmd_backend *anv_i915_kmd_backend_get(void);
+ const struct anv_kmd_backend *anv_xe_kmd_backend_get(void);
+ const struct anv_kmd_backend *anv_stub_kmd_backend_get(void);
++const struct anv_kmd_backend *anv_renkuos_kmd_backend_get(void);
++uint32_t anv_renkuos_backend_operation_mask(void);
++bool anv_renkuos_alloc_flags_supported(enum anv_bo_alloc_flags alloc_flags);
+diff --git a/src/intel/vulkan/anv_kmd_backend.c b/src/intel/vulkan/anv_kmd_backend.c
+--- a/src/intel/vulkan/anv_kmd_backend.c
++++ b/src/intel/vulkan/anv_kmd_backend.c
+@@ -36,6 +36,10 @@
+       return anv_xe_kmd_backend_get();
+    case INTEL_KMD_TYPE_STUB:
+       return anv_stub_kmd_backend_get();
++#ifdef ANV_USE_RENKUOS_DISCOVERY
++   case INTEL_KMD_TYPE_RENKUOS:
++      return anv_renkuos_kmd_backend_get();
++#endif
+    default:
+       return NULL;
+    }
+diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -270,7 +270,10 @@
+     '-DANV_USE_RENKUOS_DISCOVERY',
+     '-I' + renkuos_private_headers,
+   ]
+-  libanv_files += files('anv_renkuos_discovery.c')
++  libanv_files += files(
++    'anv_renkuos_discovery.c',
++    'renkuos/anv_kmd_backend.c',
++  )
+ endif
+ 
+ anv_deps = [
+@@ -366,6 +369,11 @@
+ endif
+ 
+ if with_tests
++  anv_tests_cpp_args = []
++  if host_machine.system() == 'haiku'
++    anv_tests_cpp_args += ['-DANV_USE_RENKUOS_DISCOVERY']
++  endif
++
+   libvulkan_intel_test = static_library(
+     'vulkan_intel_test',
+     [files('anv_gem_stubs.c'), anv_entrypoints[0]],
+@@ -403,7 +411,10 @@
+   )
+ 
+   if host_machine.system() == 'haiku'
+-    files_anv_tests += files('tests/anv_renkuos_discovery_test.c')
++    files_anv_tests += files(
++      'tests/anv_renkuos_discovery_test.c',
++      'tests/anv_renkuos_backend_test.c',
++    )
+   endif
+ 
+   test(
+@@ -412,6 +423,7 @@
+       'anv_tests',
+       [files_anv_tests, anv_entrypoints[0]],
+       c_args : anv_flags,
++      cpp_args : anv_tests_cpp_args,
+       link_with : libvulkan_intel_test,
+       dependencies : [
+         idep_gtest, dep_libdrm, dep_thread, dep_m, dep_valgrind,
+diff --git a/src/intel/vulkan/anv_renkuos_discovery.c b/src/intel/vulkan/anv_renkuos_discovery.c
+--- a/src/intel/vulkan/anv_renkuos_discovery.c
++++ b/src/intel/vulkan/anv_renkuos_discovery.c
+@@ -7,6 +7,7 @@
+ #ifdef ANV_USE_RENKUOS_DISCOVERY
+ 
+ #include "anv_private.h"
++#include "anv_kmd_backend.h"
+ 
+ #include <dirent.h>
+ #include <fcntl.h>
+@@ -59,17 +60,12 @@
+                               &info, sizeof(info));
+       close(fd);
+ 
+-      /*
+-       * No native backend operations are wired yet. Passing zero prevents
+-       * ANV from exposing this node even if a newer kernel advertises services.
+-       * The native KMD implementation will supply this mask when it exists.
+-       */
++      uint32_t backend_operations = anv_renkuos_backend_operation_mask();
+       if (status == B_OK &&
+-          anv_renkuos_device_can_create_vulkan(&info, 0)) {
++          anv_renkuos_device_can_create_vulkan(&info, backend_operations)) {
+          /*
+-          * The native backend operation mask is currently zero. This is a
+-          * fail-closed guard until physical-device creation is wired through
+-          * that backend.
++          * Physical-device construction remains gated until its native
++          * parameter and memory initialization path is connected.
+           */
+          closedir(directory);
+          return VK_ERROR_INCOMPATIBLE_DRIVER;
+diff --git a/src/intel/vulkan/anv_renkuos_discovery.h b/src/intel/vulkan/anv_renkuos_discovery.h
+--- a/src/intel/vulkan/anv_renkuos_discovery.h
++++ b/src/intel/vulkan/anv_renkuos_discovery.h
+@@ -20,6 +20,8 @@
+     ANV_RENKUOS_BACKEND_QUEUE | ANV_RENKUOS_BACKEND_TIMELINE_SYNC | \
+     ANV_RENKUOS_BACKEND_VALIDATED_SUBMISSION | \
+     ANV_RENKUOS_BACKEND_DEVICE_STATUS)
++
++uint32_t anv_renkuos_backend_operation_mask(void);
+ 
+ static inline bool
+ anv_renkuos_device_can_create_vulkan(
+diff --git a/src/intel/vulkan/tests/anv_tests.cpp b/src/intel/vulkan/tests/anv_tests.cpp
+--- a/src/intel/vulkan/tests/anv_tests.cpp
++++ b/src/intel/vulkan/tests/anv_tests.cpp
+@@ -28,6 +28,7 @@
+ 
+ #ifdef ANV_USE_RENKUOS_DISCOVERY
+ ANV_C_TEST(RenkuOS, NativeDiscoveryGate, anv_renkuos_discovery_test);
++ANV_C_TEST(RenkuOS, NativeBackend, anv_renkuos_backend_test);
+ #endif
+ 
+ extern "C" void FAIL_IN_GTEST(const char *file_path, unsigned line_number, const char *msg) {
+diff --git a/src/intel/vulkan/renkuos/anv_kmd_backend.c b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+new file mode 100644
+--- /dev/null
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -0,0 +1,176 @@
++/* Copyright © 2026 RenkuOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_kmd_backend.h"
++#include "anv_private.h"
++#include "anv_renkuos_discovery.h"
++
++#include <RenderDevice.h>
++#include <SupportDefs.h>
++
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <inttypes.h>
++#include <stdint.h>
++#include <unistd.h>
++
++bool
++anv_renkuos_alloc_flags_supported(enum anv_bo_alloc_flags flags)
++{
++   const uint32_t unsupported =
++      ANV_BO_ALLOC_EXTERNAL |
++      ANV_BO_ALLOC_IMPLICIT_SYNC |
++      ANV_BO_ALLOC_IMPLICIT_WRITE |
++      ANV_BO_ALLOC_AUX_TT_ALIGNED |
++      ANV_BO_ALLOC_LOCAL_MEM_CPU_VISIBLE |
++      ANV_BO_ALLOC_SCANOUT |
++      ANV_BO_ALLOC_TRTT |
++      ANV_BO_ALLOC_PROTECTED |
++      ANV_BO_ALLOC_IMPORTED |
++      ANV_BO_ALLOC_AUX_CCS |
++      ANV_BO_ALLOC_COMPRESSED;
++
++   return ((uint32_t)flags & unsupported) == 0;
++}
++
++static uint32_t
++renkuos_gem_create(struct anv_device *device,
++                   const struct intel_memory_class_instance **regions,
++                   uint16_t num_regions, uint64_t size,
++                   enum anv_bo_alloc_flags alloc_flags,
++                   uint64_t *actual_size)
++{
++   if (device == NULL || actual_size == NULL || size == 0 ||
++       size > INTEL_RENDER_MAX_BUFFER_SIZE || num_regions != 1 ||
++       regions == NULL || regions[0] == NULL ||
++       !anv_renkuos_alloc_flags_supported(alloc_flags))
++      return 0;
++
++   struct intel_render_buffer_create request = {
++      .struct_size = sizeof(request),
++      .abi_version = INTEL_RENDER_ABI_VERSION_1,
++      .size = size,
++   };
++   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_CREATE,
++                           &request, sizeof(request));
++   if (status != B_OK)
++      return 0;
++
++   if (request.handle == 0 || request.handle > UINT32_MAX ||
++       request.allocation_size < size ||
++       request.allocation_size > INTEL_RENDER_MAX_BUFFER_SIZE ||
++       (request.allocation_size & 4095) != 0) {
++      if (request.handle != 0) {
++         struct intel_render_buffer_reference destroy = {
++            .struct_size = sizeof(destroy),
++            .abi_version = INTEL_RENDER_ABI_VERSION_1,
++            .handle = request.handle,
++         };
++         ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_DESTROY,
++               &destroy, sizeof(destroy));
++      }
++      return 0;
++   }
++
++   *actual_size = request.allocation_size;
++   return (uint32_t)request.handle;
++}
++
++static uint32_t
++renkuos_gem_create_userptr(struct anv_device *device, void *mem, uint64_t size)
++{
++   (void)device;
++   (void)mem;
++   (void)size;
++   return 0;
++}
++
++static void
++renkuos_gem_close(struct anv_device *device, struct anv_bo *bo)
++{
++   if (device == NULL || bo == NULL || bo->gem_handle == 0)
++      return;
++
++   struct intel_render_buffer_reference request = {
++      .struct_size = sizeof(request),
++      .abi_version = INTEL_RENDER_ABI_VERSION_1,
++      .handle = bo->gem_handle,
++   };
++   ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_UNMAP,
++         &request, sizeof(request));
++   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_DESTROY,
++                           &request, sizeof(request));
++   if (status != B_OK)
++      mesa_loge("RenkuOS ANV: buffer destroy failed: %"PRId32, status);
++}
++
++static void *
++renkuos_gem_mmap(struct anv_device *device, struct anv_bo *bo,
++                 uint64_t offset, uint64_t size, void *placed_addr)
++{
++   if (device == NULL || bo == NULL || bo->gem_handle == 0 ||
++       offset != 0 || size == 0 || size > bo->size || placed_addr != NULL)
++      return MAP_FAILED;
++
++   struct intel_render_buffer_map request = {
++      .struct_size = sizeof(request),
++      .abi_version = INTEL_RENDER_ABI_VERSION_1,
++      .handle = bo->gem_handle,
++   };
++   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_MAP,
++                           &request, sizeof(request));
++   if (status != B_OK)
++      return MAP_FAILED;
++
++   if (request.area_id > INT32_MAX ||
++       request.address == 0 || request.address > UINTPTR_MAX ||
++       request.size < size) {
++      struct intel_render_buffer_reference unmap = {
++         .struct_size = sizeof(unmap),
++         .abi_version = INTEL_RENDER_ABI_VERSION_1,
++         .handle = bo->gem_handle,
++      };
++      ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_UNMAP,
++            &unmap, sizeof(unmap));
++      return MAP_FAILED;
++   }
++
++   return (void *)(uintptr_t)request.address;
++}
++
++static uint32_t
++renkuos_bo_alloc_flags_to_bo_flags(struct anv_device *device,
++                                   enum anv_bo_alloc_flags alloc_flags)
++{
++   (void)device;
++   (void)alloc_flags;
++   return 0;
++}
++
++uint32_t
++anv_renkuos_backend_operation_mask(void)
++{
++   const struct anv_kmd_backend *backend =
++      anv_renkuos_kmd_backend_get();
++   if (backend == NULL || backend->gem_create == NULL ||
++       backend->gem_close == NULL || backend->gem_mmap == NULL ||
++       backend->bo_alloc_flags_to_bo_flags == NULL)
++      return 0;
++
++   return ANV_RENKUOS_BACKEND_OBJECTS;
++}
++
++const struct anv_kmd_backend *
++anv_renkuos_kmd_backend_get(void)
++{
++   static const struct anv_kmd_backend backend = {
++      .gem_create = renkuos_gem_create,
++      .gem_create_userptr = renkuos_gem_create_userptr,
++      .gem_close = renkuos_gem_close,
++      .gem_mmap = renkuos_gem_mmap,
++      .bo_alloc_flags_to_bo_flags = renkuos_bo_alloc_flags_to_bo_flags,
++   };
++
++   return &backend;
++}
+diff --git a/src/intel/vulkan/tests/anv_renkuos_backend_test.c b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+new file mode 100644
+--- /dev/null
++++ b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+@@ -0,0 +1,40 @@
++/* Copyright © 2026 RenkuOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_private.h"
++#include "anv_kmd_backend.h"
++#include "anv_renkuos_discovery.h"
++#include "test_common.h"
++
++void anv_renkuos_backend_test(void);
++
++void
++anv_renkuos_backend_test(void)
++{
++   const struct anv_kmd_backend *backend =
++      anv_kmd_backend_get(INTEL_KMD_TYPE_RENKUOS);
++
++   ASSERT(backend != NULL);
++   ASSERT(backend->gem_create != NULL);
++   ASSERT(backend->gem_create_userptr != NULL);
++   ASSERT(backend->gem_close != NULL);
++   ASSERT(backend->gem_mmap != NULL);
++   ASSERT(backend->bo_alloc_flags_to_bo_flags != NULL);
++   ASSERT(backend->device_setup_context_or_vm == NULL);
++   ASSERT(backend->vm_bind_bo == NULL);
++   ASSERT(backend->queue_exec_locked == NULL);
++   ASSERT(!anv_kmd_backend_is_complete(backend));
++   ASSERT(anv_renkuos_backend_operation_mask() ==
++          ANV_RENKUOS_BACKEND_OBJECTS);
++
++   const enum anv_bo_alloc_flags shader_heap_flags =
++      ANV_BO_ALLOC_FIXED_ADDRESS |
++      ANV_BO_ALLOC_MAPPED |
++      ANV_BO_ALLOC_HOST_CACHED_COHERENT |
++      ANV_BO_ALLOC_CAPTURE |
++      ANV_BO_ALLOC_INTERNAL;
++   ASSERT(anv_renkuos_alloc_flags_supported(shader_heap_flags));
++   ASSERT(!anv_renkuos_alloc_flags_supported(
++      shader_heap_flags | ANV_BO_ALLOC_EXTERNAL));
++}

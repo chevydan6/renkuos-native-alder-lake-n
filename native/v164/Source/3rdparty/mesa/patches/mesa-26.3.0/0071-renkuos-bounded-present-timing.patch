@@ -1,0 +1,374 @@
+# SPDX-License-Identifier: MIT
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -1963,4 +1963,5 @@
+    /* Native RenkuOS queue handle returned by the private render ABI. */
+    uint64_t                                  renkuos_queue_handle;
++   struct anv_renkuos_submit_log            *renkuos_submit_log;
+
+    /** Context/Engine id which executes companion RCS command buffer */
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -15,4 +15,5 @@
+ #include "anv_renkuos_discovery.h"
+
++#include <OS.h>
+ #include <RenderDevice.h>
+ #include <SupportDefs.h>
+@@ -400,4 +401,35 @@
+ }
+
++/* Include the cost of the existing trace around the synchronous ioctl.
++ * The returned sequence is local to this queue, not the global image ID.
++ */
++struct anv_renkuos_submit_time {
++   uint64_t sequence, bytes;
++   int64_t begin_us, end_us;
++   int32_t status;
++};
++
++struct anv_renkuos_submit_log {
++   unsigned count;
++   struct anv_renkuos_submit_time rows[366];
++};
++
++static struct anv_renkuos_submit_time *
++renkuos_reserve_submit_time(struct anv_renkuos_submit_log *log)
++{
++   if (!log)
++      return NULL;
++
++   /* Both regular and internal submissions can reach this hook. */
++   unsigned i = p_atomic_read(&log->count);
++   while (i < ARRAY_SIZE(log->rows)) {
++      unsigned old = p_atomic_cmpxchg(&log->count, i, i + 1);
++      if (old == i)
++         return &log->rows[i];
++      i = old;
++   }
++   return NULL;
++}
++
+ static VkResult
+ renkuos_queue_submit(struct anv_queue *queue, struct anv_bo *bo,
+@@ -438,7 +470,17 @@
+       .scratch_offset = scratch.offset,
+    };
++   struct anv_renkuos_submit_time *row =
++      renkuos_reserve_submit_time(queue->renkuos_submit_log);
++   if (row)
++      row->begin_us = system_time();
+    status_t status = renkuos_render_ioctl(queue->device->fd,
+       INTEL_RENDER_IOCTL_QUEUE_SUBMIT_SCRATCH, &scratch_request,
+       sizeof(scratch_request));
++   if (row) {
++      row->end_us = system_time();
++      row->sequence = scratch_request.sequence;
++      row->bytes = command_size;
++      row->status = status;
++   }
+    request.failure_stage = scratch_request.failure_stage;
+    request.sequence = scratch_request.sequence;
+@@ -517,4 +559,10 @@
+
+    queue->renkuos_queue_handle = request.handle;
++   queue->renkuos_submit_log = NULL;
++   if (device->physical->renkuos_private_rcs &&
++       debug_get_bool_option("RENKUOS_ANV_TRACE", false)) {
++      queue->renkuos_submit_log = vk_zalloc(&device->vk.alloc,
++         sizeof(struct anv_renkuos_submit_log), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   }
+    return VK_SUCCESS;
+ }
+@@ -537,4 +585,16 @@
+    else
+       queue->renkuos_queue_handle = 0;
++
++   struct anv_renkuos_submit_log *log = queue->renkuos_submit_log;
++   if (log) {
++      for (unsigned i = 0; i < log->count; ++i) {
++         const struct anv_renkuos_submit_time *row = &log->rows[i];
++         fprintf(stderr, "RENKU_ANV i=%u seq=%"PRIu64" bytes=%"PRIu64
++                 " begin_us=%"PRId64" end_us=%"PRId64" status=%"PRId32"\n",
++                 i, row->sequence, row->bytes, row->begin_us, row->end_us, row->status);
++      }
++      vk_free(&device->vk.alloc, log);
++      queue->renkuos_submit_log = NULL;
++   }
+ }
+
+--- a/src/vulkan/wsi/present_readback.c
++++ b/src/vulkan/wsi/present_readback.c
+@@ -2,2 +2,3 @@
+ #include "present_readback.h"
++#include <OS.h>
+
+@@ -15,2 +16,6 @@
+-	VkResult result = wait(device, 1, &image->completion, VK_TRUE, timeout_ns);
+-	if (result != VK_SUCCESS)
++	if (image->timing)
++		image->timing->wait_us = system_time();
++	VkResult result = wait(device, 1, &image->completion, VK_TRUE, timeout_ns);
++	if (image->timing)
++		image->timing->waited_us = system_time();
++	if (result != VK_SUCCESS)
+@@ -30,3 +35,3 @@
+-	switch (renku_present_rgba(presenter, image->mapping + image->pixel_offset,
+-		image->allocation_size - image->pixel_offset, image->stride)) {
+-		case RENKU_PRESENT_OK: return VK_SUCCESS;
++	switch (renku_present_rgba(presenter, image->mapping + image->pixel_offset,
++		image->allocation_size - image->pixel_offset, image->stride, image->timing)) {
++		case RENKU_PRESENT_OK: return VK_SUCCESS;
+--- a/src/vulkan/wsi/present_readback.h
++++ b/src/vulkan/wsi/present_readback.h
+@@ -21,2 +21,3 @@
+-	VkFence completion;
++	VkFence completion;
++	struct renku_present_timing* timing;
+ };
+--- a/src/vulkan/wsi/presenter.cpp
++++ b/src/vulkan/wsi/presenter.cpp
+@@ -66,3 +66,4 @@
+ renku_present_rgba(renku_presenter* p, const uint8_t* pixels,
+-	size_t available, size_t stride)
++	size_t available, size_t stride,
++	renku_present_timing* timing)
+ {
+@@ -91,3 +92,8 @@
+-	initialLooper->Unlock();
+-	if (screen.WaitForRetrace(100000) != B_OK)
+-		return RENKU_PRESENT_BUSY;
++	initialLooper->Unlock();
++	if (timing)
++		timing->retrace_us = system_time();
++	const status_t retrace = screen.WaitForRetrace(100000);
++	if (timing)
++		timing->retraced_us = system_time();
++	if (retrace != B_OK)
++		return RENKU_PRESENT_BUSY;
+@@ -99,2 +105,4 @@
+-		return RENKU_PRESENT_NO_MEMORY;
+-	lock = p->target.LockTargetWithTimeout(100000);
++		return RENKU_PRESENT_NO_MEMORY;
++	if (timing)
++		timing->bitmap_us = system_time();
++	lock = p->target.LockTargetWithTimeout(100000);
+@@ -112,2 +120,4 @@
+-			const BRect destination = view->Bounds();
+-			for (size_t y = 0; y < height; ++y) {
++			const BRect destination = view->Bounds();
++			if (timing)
++				timing->copy_us = system_time();
++			for (size_t y = 0; y < height; ++y) {
+@@ -118,4 +128,8 @@
+-			}
+-			view->SetViewBitmap(&bitmap, bounds, destination, B_FOLLOW_LEFT_TOP, 0);
+-			view->DrawBitmap(&bitmap, bounds, destination);
+-			status = RENKU_PRESENT_OK;
++			}
++			if (timing)
++				timing->copied_us = system_time();
++			view->SetViewBitmap(&bitmap, bounds, destination, B_FOLLOW_LEFT_TOP, 0);
++			view->DrawBitmap(&bitmap, bounds, destination);
++			if (timing)
++				timing->drawn_us = system_time();
++			status = RENKU_PRESENT_OK;
+--- a/src/vulkan/wsi/presenter.h
++++ b/src/vulkan/wsi/presenter.h
+@@ -9,2 +9,11 @@
+ #endif
++
++// Absolute guest system_time() samples. Zero means a stage was not reached.
++struct renku_present_timing {
++	int64_t begin_us, submitted_us, wait_us, waited_us;
++	int64_t retrace_us, retraced_us, bitmap_us;
++	int64_t copy_us, copied_us, drawn_us, end_us;
++	uint32_t image;
++	int32_t result;
++};
+
+@@ -28,3 +37,4 @@
+ enum renku_present_result renku_present_rgba(struct renku_presenter* presenter,
+-	const uint8_t* pixels, size_t available, size_t stride);
++	const uint8_t* pixels, size_t available, size_t stride,
++	struct renku_present_timing* timing);
+
+--- a/src/vulkan/wsi/wsi_common_renkuos.c
++++ b/src/vulkan/wsi/wsi_common_renkuos.c
+@@ -46,4 +46,7 @@
+  */
+
++#include <OS.h>
++#include <inttypes.h>
++#include <stdio.h>
+ #include <errno.h>
+ #include <pthread.h>
+@@ -54,4 +57,5 @@
+ #include "present_readback.h" /* Supplied renku_wait_and_present declaration. */
+ #include "util/macros.h"
++#include "util/u_debug.h"
+ #include "renku_resize_policy.h"
+ #include "util/timespec.h"
+@@ -156,4 +160,84 @@
+ };
+
++#define RENKU_PRESENT_LIMIT 180
++#define RENKU_CPU_PERIOD 16
++
++struct renku_cpu_sample {
++   int64_t begin_us, end_us;
++   int32_t status;
++   uint32_t enabled;
++   uint64_t hz[4];
++   int64_t active_us[4];
++};
++
++struct renku_present_log {
++   uint32_t count;
++   uint32_t cpu_count;
++   bool aperf;
++   struct renku_present_timing rows[RENKU_PRESENT_LIMIT];
++   struct renku_cpu_sample cpu[DIV_ROUND_UP(RENKU_PRESENT_LIMIT, RENKU_CPU_PERIOD)];
++};
++
++static void
++renku_init_cpu_trace(struct renku_present_log *log)
++{
++   system_info info;
++   if (get_system_info(&info) == B_OK)
++      log->cpu_count = info.cpu_count;
++#if defined(__i386__) || defined(__x86_64__)
++   /* CPUID reflects the executing processor. Without APERF/MPERF the
++    * kernel can return a nominal frequency.
++    */
++   cpuid_info id;
++   log->aperf = get_cpuid(&id, 0, 0) == B_OK && id.regs.eax >= 6 &&
++                get_cpuid(&id, 6, 0) == B_OK && (id.regs.ecx & 1);
++#endif
++}
++
++static void
++renku_sample_cpu(struct renku_present_log *log, uint32_t i)
++{
++   cpu_info info[4] = { 0 };
++   if (i % RENKU_CPU_PERIOD || !log->aperf || !log->cpu_count ||
++       log->cpu_count > ARRAY_SIZE(info))
++      return;
++
++   /* Index zero primes the kernel's shared frequency history. The query
++    * can synchronize with other CPUs, so measure its cost separately.
++    */
++   struct renku_cpu_sample *s = &log->cpu[i / RENKU_CPU_PERIOD];
++   s->begin_us = system_time();
++   s->status = get_cpu_info(0, log->cpu_count, info);
++   s->end_us = system_time();
++   if (s->status != B_OK)
++      return;
++   for (uint32_t j = 0; j < log->cpu_count; ++j) {
++      if (!info[j].enabled)
++         continue;
++      s->enabled |= 1u << j;
++      s->hz[j] = info[j].current_frequency;
++      s->active_us[j] = info[j].active_time;
++   }
++}
++
++static void
++renku_dump_cpu_trace(const struct renku_present_log *log)
++{
++   fprintf(stderr, "RENKU_CPU_SCOPE count=%"PRIu32" aperf=%u\n",
++           log->cpu_count, (unsigned)log->aperf);
++   for (uint32_t i = 0; i < log->count; i += RENKU_CPU_PERIOD) {
++      const struct renku_cpu_sample *s = &log->cpu[i / RENKU_CPU_PERIOD];
++      if (s->begin_us == 0)
++         continue;
++      fprintf(stderr, "RENKU_CPU i=%"PRIu32" begin_us=%"PRId64" end_us=%"PRId64
++              " status=%"PRId32" enabled=%"PRIu32
++              " hz=%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64
++              " active_us=%"PRId64",%"PRId64",%"PRId64",%"PRId64"\n",
++              i, s->begin_us, s->end_us, s->status, s->enabled,
++              s->hz[0], s->hz[1], s->hz[2], s->hz[3],
++              s->active_us[0], s->active_us[1], s->active_us[2], s->active_us[3]);
++   }
++}
++
+ struct renku_swapchain {
+    struct wsi_swapchain base;
+@@ -163,4 +247,5 @@
+    VkExtent2D extent;
+    struct renku_image images[RENKU_MAX_IMAGES];
++   struct renku_present_log *log;
+    VkResult status;
+    uint32_t next_image;
+@@ -659,4 +744,12 @@
+          image->needs_drain = false;
+          chain->present_users++;
++         /* The surface lock serializes reservation. The admitted image owns
++          * this slot through present_end, even on a failed submission.
++          */
++         if (chain->log && chain->log->count < ARRAY_SIZE(chain->log->rows)) {
++            image->readback.timing = &chain->log->rows[chain->log->count++];
++            image->readback.timing->image = index;
++            image->readback.timing->begin_us = system_time();
++         }
+       }
+    }
+@@ -674,4 +767,6 @@
+    assert(image->state == RENKU_IMAGE_SUBMITTING);
+    image->state = RENKU_IMAGE_GPU_PENDING;
++   if (image->readback.timing)
++      image->readback.timing->submitted_us = system_time();
+    image->fence_submitted = true;
+    image->needs_drain = true;
+@@ -746,4 +841,16 @@
+    struct renku_surface *surface = chain->surface;
+    struct renku_image *image = &chain->images[index];
++
++   /* This image remains admitted until the state transition under the
++    * surface lock below. Do not hold a lock across a CPU query.
++    */
++   struct renku_present_timing *timing = image->readback.timing;
++   if (timing) {
++      timing->end_us = system_time();
++      timing->result = result;
++      if (result == VK_SUCCESS)
++         renku_sample_cpu(chain->log, timing - chain->log->rows);
++      image->readback.timing = NULL;
++   }
+
+    pthread_mutex_lock(&surface->lock);
+@@ -802,4 +909,22 @@
+    }
+
++   if (chain->log) {
++      fprintf(stderr, "RENKUOS_ANV_PATCH_0071_PRESENT_TIMING\n");
++      for (uint32_t i = 0; i < chain->log->count; ++i) {
++         const struct renku_present_timing *r = &chain->log->rows[i];
++         fprintf(stderr, "RENKU_WSI i=%"PRIu32" image=%"PRIu32
++                 " begin_us=%"PRId64" submitted_us=%"PRId64
++                 " wait_us=%"PRId64" waited_us=%"PRId64
++                 " retrace_us=%"PRId64" retraced_us=%"PRId64
++                 " bitmap_us=%"PRId64" copy_us=%"PRId64" copied_us=%"PRId64
++                 " drawn_us=%"PRId64" end_us=%"PRId64" result=%"PRId32"\n",
++                 i, r->image, r->begin_us, r->submitted_us, r->wait_us, r->waited_us,
++                 r->retrace_us, r->retraced_us, r->bitmap_us, r->copy_us, r->copied_us,
++                 r->drawn_us, r->end_us, r->result);
++      }
++      renku_dump_cpu_trace(chain->log);
++      vk_free(&alloc, chain->log);
++   }
++
+    wsi_swapchain_finish(base);
+    vk_free(&alloc, chain);
+@@ -942,4 +1067,11 @@
+       goto fail_images;
+
++   if (debug_get_bool_option("RENKUOS_ANV_TRACE", false)) {
++      chain->log = vk_zalloc(allocator, sizeof(struct renku_present_log),
++                             8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (chain->log)
++         renku_init_cpu_trace(chain->log);
++   }
++
+    *out = &chain->base;
+    return VK_SUCCESS;

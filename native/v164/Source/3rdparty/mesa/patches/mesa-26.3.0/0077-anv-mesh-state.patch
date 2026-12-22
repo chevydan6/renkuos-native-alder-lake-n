@@ -1,0 +1,173 @@
+--- a/src/intel/vulkan/renkuos/renkuos_frame_capture.h
++++ b/src/intel/vulkan/renkuos/renkuos_frame_capture.h
+@@ -128,12 +128,46 @@
+    return i == n;
+ }
+ 
+-static inline bool
+-renkuos_capture_frame(const uint32_t *w, size_t bytes,
++/* For an unpublished mesh submission, inspect ANV-owned tables and
++ * dynamic records only. Check framing before the first pool read.
++ * This is diagnostic and cannot change the submission result. */
++static inline bool
++renkuos_mesh_shape(const uint32_t *w, size_t n)
++{
++   if (!w || n < 284 || n > 32768 || w[13] != 0x61010014 ||
++       w[211] != 0x78050006 || w[241] != 0x7b000005 ||
++       w[248] != 0x78050006 || w[278] != 0x7a000004 ||
++       w[279] != 0x105002 || w[n-1] != 0x05000000)
++      return false;
++   unsigned clears = 0, indexed = 0, fullscreen = 0;
++   bool mesh = false;
++   for (size_t i = 0; i < n; ) {
++      const uint32_t h = w[i];
++      const unsigned length = renkuos_frame_length(h);
++      if (length > n-i || (h == 0x05000000 && i != n-1) ||
++          (h == 0x61010014 && i != 13))
++         return false;
++      if (h == 0x7b000005)
++         ++clears;
++      if (h == 0x7b000808) {
++         indexed += w[i+1] == 256;
++         fullscreen += !w[i+1] && w[i+2] == 3;
++      }
++      if (h == 0x7820000a && ((w[i+3] >> 18) & 255) == 5)
++         mesh = true;
++      i += length;
++   }
++   return mesh && clears == 4 && indexed && fullscreen >= 2;
++}
++
++static inline bool
++renkuos_capture_frame_records(const uint32_t *w, size_t bytes,
+    bool (*read_state)(void *, unsigned, unsigned, uint64_t, uint32_t, void *),
+-   void *ctx)
+-{
+-   if (!read_state || bytes != 96184 || !renkuos_frame_shape(w, bytes/4))
++   void *ctx, bool mesh)
++{
++   if (!read_state || bytes % 4 ||
++       (mesh ? !renkuos_mesh_shape(w, bytes/4)
++             : bytes != 96184 || !renkuos_frame_shape(w, bytes/4)))
+       return false;
+    const uint32_t *sba = w + 13;
+    if ((sba[4] & 4095) != 65 || (sba[6] & 4095) != 65 ||
+@@ -162,8 +196,9 @@
+          if (!entries && h == 0x78260000)
+             continue;
+          const uint32_t offset = w[i+1];
+-         uint32_t table[3] = {0};
+-         if ((offset & 0xffff001f) || !entries || entries > 3 ||
++         uint32_t table[5] = {0};
++         if ((offset & 0xffff001f) || !entries || entries > (mesh ? 5u : 3u) ||
++             (mesh && !(entries & 1) && h == 0x782a0000) ||
+              (h == 0x78260000 && entries != 2) ||
+              surface + offset + entries*4 > limit ||
+              !read_state(ctx, 2, i, surface+offset, entries*4, table))
+@@ -185,7 +220,14 @@
+       case 0x78230000: length = 8; align = 32; break;
+       case 0x78210000: length = 64; align = 64; break;
+       case 0x780f0000: length = 8; align = 32; break;
+-      case 0x782f0000: length = 16; align = 32; kind = 3; ++samplers; break;
++      case 0x782f0000:
++         if (mesh && ps != 3 && ps != 5)
++            return false;
++         length = mesh && ps == 5 ? 32 : 16;
++         align = 32;
++         kind = 3;
++         ++samplers;
++         break;
+       default: continue;
+       }
+       const uint32_t offset = w[i+1] & ~(align-1);
+@@ -194,6 +236,14 @@
+           !read_state(ctx, kind, i, dynamic+offset, length, data))
+          return false;
+    }
+-   return tables == 603 && samplers == 3;
++   return mesh ? (tables && samplers) : tables == 603 && samplers == 3;
++}
++
++static inline bool
++renkuos_capture_frame(const uint32_t *w, size_t bytes,
++   bool (*read_state)(void *, unsigned, unsigned, uint64_t, uint32_t, void *),
++   void *ctx)
++{
++   return renkuos_capture_frame_records(w, bytes, read_state, ctx, false);
+ }
+ #endif
+--- a/src/intel/vulkan/renkuos/renkuos_transfer_trace.h
++++ b/src/intel/vulkan/renkuos/renkuos_transfer_trace.h
+@@ -9,6 +9,7 @@
+    struct anv_device *device;
+    unsigned records;
+    bool frame;
++   bool mesh;
+ };
+ 
+ /* Called synchronously under device->mutex, which also serializes pool
+@@ -21,8 +22,8 @@
+ {
+    struct renkuos_trace_state *trace = data;
+    const uint64_t limit = UINT64_C(1) << 48;
+-   if (!out || !len || len > 128 || kind >= 6 || draw == 0 || draw > (trace->frame ? 24045 : 128) ||
+-       trace->records >= (trace->frame ? 1830 : 6 * 128) || addr >= limit || len > limit - addr)
++   if (!out || !len || len > 128 || kind >= 6 || draw == 0 || draw > (trace->mesh ? 32767 : trace->frame ? 24045 : 128) ||
++       trace->records >= (trace->mesh ? 4096 : trace->frame ? 1830 : 6 * 128) || addr >= limit || len > limit - addr)
+       return false;
+ 
+    struct anv_device *dev = trace->device;
+@@ -80,7 +81,7 @@
+ {
+    if (!debug_get_bool_option("RENKUOS_ANV_TRANSFER_TRACE", false))
+       return;
+-   struct renkuos_trace_state trace = { dev, 0, false };
++   struct renkuos_trace_state trace = { dev, 0, false, false };
+    fprintf(stderr, "RENKUOS_ANV_PATCH_0075_TRANSFER_TRACE\n");
+    fprintf(stderr, "RenkuOS ANV transfer begin bytes=%zu\n", bytes);
+    const bool ok = renkuos_capture_transfers(words, bytes, renkuos_trace_record,
+@@ -94,7 +95,7 @@
+ {
+    if (!debug_get_bool_option("RENKUOS_ANV_FRAME_STATE", false))
+       return;
+-   struct renkuos_trace_state trace = { dev, 0, true };
++   struct renkuos_trace_state trace = { dev, 0, true, false };
+    fprintf(stderr, "RenkuOS ANV frame_state begin bytes=%zu RENKUOS_ANV_PATCH_0076_FRAME_STATE\n", bytes);
+    const bool ok = renkuos_capture_frame(words, bytes, renkuos_trace_record,
+                                          &trace);
+@@ -102,4 +103,17 @@
+            trace.records, ok ? 1u : 0u);
+ }
+ 
++static void
++renkuos_trace_mesh(struct anv_device *dev, const uint32_t *words, size_t bytes)
++{
++   if (!debug_get_bool_option("RENKUOS_ANV_FRAME_STATE", false))
++      return;
++   struct renkuos_trace_state trace = { dev, 0, true, true };
++   fprintf(stderr, "RenkuOS ANV mesh_state begin bytes=%zu RENKUOS_ANV_PATCH_0077_MESH_STATE\n", bytes);
++   const bool ok = renkuos_capture_frame_records(words, bytes, renkuos_trace_record,
++                                                 &trace, true);
++   fprintf(stderr, "RenkuOS ANV mesh_state end records=%u complete=%u\n",
++           trace.records, ok ? 1u : 0u);
++}
++
+ #endif
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -555,7 +555,15 @@
+              (failure.flags & INTEL_RENDER_QUEUE_FAILURE_INFO_STATUS_VALID) &&
+              failure.operation_status == status && !failure.cleanup_stage &&
+              !failure.cleanup_status)
++         {
+             renkuos_trace_transfers(queue->device, words, command_size);
++            if (failure.flags == 15 &&
++                failure.result_kind == INTEL_RENDER_QUEUE_FAILURE_RESULT_ENUM &&
++                failure.detail_kind == INTEL_RENDER_QUEUE_FAILURE_DETAIL_DRAW_PREFLIGHT &&
++                failure.detail0 == INTEL_RENDER_DRAW_BUILD_IMAGE &&
++                failure.detail1 == 248 && failure.operation_result == 11)
++               renkuos_trace_mesh(queue->device, words, command_size);
++         }
+          if (linear_primary && !request.sequence && command_size == 96184 &&
+              request.failure_stage == INTEL_RENDER_QUEUE_FAILURE_STREAM_ANALYSIS &&
+              info_status == B_OK && failure.struct_size == sizeof(failure) &&

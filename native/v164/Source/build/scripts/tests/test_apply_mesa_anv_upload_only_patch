@@ -1,0 +1,47 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+[[ $# -eq 1 ]] || {
+	echo "Usage: $0 <Mesa source tree patched through 0067>" >&2
+	exit 2
+}
+
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+source=$(realpath "$1")
+patch_file="$root/3rdparty/mesa/patches/mesa-26.3.0/0068-anv-opt-in-raw-upload-only-capture.patch"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/mesa-anv-upload-only.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+mkdir -p "$tmp/src/intel/vulkan"
+cp "$source/src/intel/vulkan/anv_private.h" "$tmp/src/intel/vulkan/"
+cp "$source/src/intel/vulkan/anv_shader.c" "$tmp/src/intel/vulkan/"
+(cd "$tmp" && patch -s -p1 < "$patch_file")
+
+python3 - "$tmp/src/intel/vulkan/anv_shader.c" <<'PY'
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1]).read_text(encoding="utf-8")
+guard = "if (device->shader_dump.upload_capture_only)\n      return;"
+
+def body(start, end):
+    first = source.index(start)
+    last = source.index(end, first + len(start))
+    return source[first:last]
+
+variant = body("anv_device_dump_shader_variant(", "/* Capture the exact")
+if guard not in variant or variant.index(guard) > variant.index("const struct intel_device_info"):
+    raise SystemExit("0068 must stop shader assembly inside the variant helper")
+
+dispatch = body("anv_device_maybe_dump_shader(", "static void\nanv_shader_destroy")
+if guard not in dispatch:
+    raise SystemExit("0068 must guard the assembly dispatch helper")
+if dispatch.index(guard) > dispatch.index("intel_shader_dump_filter"):
+    raise SystemExit("0068 assembly-dispatch guard must precede filter/variant dispatch")
+
+if "anv_device_maybe_dump_shader(device, shader);" not in source:
+    raise SystemExit("test fixture no longer exercises the upload call path")
+print("Mesa 0068 suppresses assembly dispatch only in upload-only mode")
+PY

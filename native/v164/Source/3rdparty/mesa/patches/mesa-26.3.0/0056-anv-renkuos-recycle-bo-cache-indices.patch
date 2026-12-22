@@ -1,0 +1,208 @@
+SPDX-License-Identifier: MIT
+From: RenkuOS graphics integration
+Subject: [PATCH] anv/renkuos: recycle userspace BO cache indices
+
+Native handles remain monotonically increasing and are still used for
+ioctls. Use local reusable indices for host BO bookkeeping.
+
+diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -1419,10 +1419,10 @@
+    const unsigned bucket = size_log2 - 12;
+    assert(bucket < ARRAY_SIZE(pool->free_list));
+
+-   assert(util_sparse_array_get(&pool->device->bo_cache.bo_map,
+-                                bo->gem_handle) == bo);
++   uint32_t cache_index = anv_bo_cache_index(bo);
++   assert(anv_device_lookup_bo(pool->device, cache_index) == bo);
+    util_sparse_array_free_list_push(&pool->free_list[bucket],
+-                                    &bo->gem_handle, 1);
++                                    &cache_index, 1);
+ }
+
+ // Scratch pool
+@@ -1597,6 +1597,8 @@
+ anv_bo_cache_init(struct anv_bo_cache *cache, struct anv_device *device)
+ {
+    util_sparse_array_init(&cache->bo_map, sizeof(struct anv_bo), 1024);
++   cache->renkuos_last_bo_index = 0;
++   cache->renkuos_free_bo_index = 0;
+    simple_mtx_init(&cache->mutex, mtx_plain);
+
+    return VK_SUCCESS;
+@@ -1733,6 +1735,31 @@
+    }
+
+    return VK_SUCCESS;
++}
++
++static struct anv_bo *
++anv_renkuos_cache_store_bo(struct anv_device *device, struct anv_bo *new_bo)
++{
++   struct anv_bo_cache *cache = &device->bo_cache;
++   simple_mtx_lock(&cache->mutex);
++
++   uint32_t index = cache->renkuos_free_bo_index;
++   struct anv_bo *bo = NULL;
++   if (index != 0) {
++      bo = anv_device_lookup_bo(device, index);
++      cache->renkuos_free_bo_index = bo->free_index;
++   } else if (cache->renkuos_last_bo_index != UINT32_MAX) {
++      index = ++cache->renkuos_last_bo_index;
++      bo = anv_device_lookup_bo(device, index);
++   }
++   if (bo != NULL) {
++      assert(bo->refcount == 0);
++      new_bo->renkuos_cache_index = index;
++      *bo = *new_bo;
++   }
++
++   simple_mtx_unlock(&cache->mutex);
++   return bo;
+ }
+
+ VkResult
+@@ -1874,11 +1901,18 @@
+
+    assert(new_bo.gem_handle);
+
+-   /* If we just got this gem_handle from anv_bo_init_new then we know no one
+-    * else is touching this BO at the moment so we don't need to lock here.
+-    */
+-   struct anv_bo *bo = anv_device_lookup_bo(device, new_bo.gem_handle);
+-   *bo = new_bo;
++   struct anv_bo *bo;
++   if (device->info->kmd_type == INTEL_KMD_TYPE_RENKUOS) {
++      bo = anv_renkuos_cache_store_bo(device, &new_bo);
++      if (bo == NULL) {
++         anv_bo_finish(device, &new_bo);
++         return vk_error(device, VK_ERROR_TOO_MANY_OBJECTS);
++      }
++   } else {
++      /* A newly created GEM handle has no concurrent users. */
++      bo = anv_device_lookup_bo(device, new_bo.gem_handle);
++      *bo = new_bo;
++   }
+
+    *bo_out = bo;
+
+@@ -2132,6 +2166,9 @@
+
+    struct anv_bo_cache *cache = &device->bo_cache;
+
++   if (device->info->kmd_type == INTEL_KMD_TYPE_RENKUOS)
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
+    simple_mtx_lock(&cache->mutex);
+
+    uint32_t gem_handle = anv_gem_fd_to_handle(device, fd);
+@@ -2221,6 +2258,9 @@
+ anv_device_export_bo(struct anv_device *device,
+                      struct anv_bo *bo, int *fd_out)
+ {
++   if (device->info->kmd_type == INTEL_KMD_TYPE_RENKUOS)
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
+    assert(anv_device_lookup_bo(device, bo->gem_handle) == bo);
+
+    /* This BO must have been flagged external in order for us to be able
+@@ -2307,7 +2347,7 @@
+    }
+
+    assert(bo_is_xe_userptr ||
+-          anv_device_lookup_bo(device, bo->gem_handle) == bo);
++          anv_device_lookup_bo(device, anv_bo_cache_index(bo)) == bo);
+
+    ANV_RMV(bo_destroy, device, bo);
+
+@@ -2327,6 +2367,11 @@
+
+    anv_bo_finish(device, &old_bo);
+
++   if (old_bo.renkuos_cache_index != 0) {
++      bo->free_index = cache->renkuos_free_bo_index;
++      cache->renkuos_free_bo_index = old_bo.renkuos_cache_index;
++   }
++
+    /* Don't unlock until we've actually closed the BO.  The whole point of
+     * the BO cache is to ensure that we correctly handle races with creating
+     * and releasing GEM handles and we don't want to let someone import the BO
+diff --git a/src/intel/vulkan/anv_batch_chain.c b/src/intel/vulkan/anv_batch_chain.c
+--- a/src/intel/vulkan/anv_batch_chain.c
++++ b/src/intel/vulkan/anv_batch_chain.c
+@@ -124,7 +124,7 @@
+    if (!target_bo)
+       return VK_SUCCESS;
+
+-   uint32_t idx = target_bo->gem_handle;
++   uint32_t idx = anv_bo_cache_index(target_bo);
+    VkResult result = anv_reloc_list_grow_deps(list,
+                                               (idx / BITSET_WORDBITS) + 1);
+    if (unlikely(result != VK_SUCCESS))
+diff --git a/src/intel/vulkan/anv_device.c b/src/intel/vulkan/anv_device.c
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -190,8 +190,8 @@
+          BITSET_WORD mask = deps[w];
+          while (mask) {
+             int i = u_bit_scan(&mask);
+-            uint32_t gem_handle = w * BITSET_WORDBITS + i;
+-            struct anv_bo *bo = anv_device_lookup_bo(device, gem_handle);
++            uint32_t cache_index = w * BITSET_WORDBITS + i;
++            struct anv_bo *bo = anv_device_lookup_bo(device, cache_index);
+             assert(bo->refcount > 0);
+             uint64_t bo_address = bo->offset & (~0ull >> 16);
+             if (address >= bo_address && address < bo_address + bo->size) {
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -434,6 +434,11 @@
+    /* All userptr bos in Xe KMD has gem_handle set to workaround_bo->gem_handle */
+    uint32_t gem_handle;
+
++   /* RenkuOS kernel handles never recycle. Use a separate dense index for
++    * the userspace BO table, pool free lists and dependency bitsets.
++    */
++   uint32_t renkuos_cache_index;
++
+    uint32_t refcount;
+
+    /* Index into the current validation list.  This is used by the
+@@ -490,6 +495,13 @@
+ anv_bo_get_real(struct anv_bo *bo)
+ {
+    return bo->slab_parent ? bo->slab_parent : bo;
++}
++
++static inline uint32_t
++anv_bo_cache_index(struct anv_bo *bo)
++{
++   bo = anv_bo_get_real(bo);
++   return bo->renkuos_cache_index ? bo->renkuos_cache_index : bo->gem_handle;
+ }
+
+ static inline bool
+@@ -967,6 +979,9 @@
+ struct anv_bo_cache {
+    struct util_sparse_array bo_map;
+    simple_mtx_t mutex;
++   /* Protected by mutex. Index zero is reserved as the free-list sentinel. */
++   uint32_t renkuos_last_bo_index;
++   uint32_t renkuos_free_bo_index;
+ };
+
+ VkResult anv_bo_cache_init(struct anv_bo_cache *cache,
+@@ -3217,9 +3232,9 @@
+ }
+
+ static inline struct anv_bo *
+-anv_device_lookup_bo(struct anv_device *device, uint32_t gem_handle)
+-{
+-   return util_sparse_array_get(&device->bo_cache.bo_map, gem_handle);
++anv_device_lookup_bo(struct anv_device *device, uint32_t cache_index)
++{
++   return util_sparse_array_get(&device->bo_cache.bo_map, cache_index);
+ }
+
+ VkResult anv_device_print_init(struct anv_device *device);

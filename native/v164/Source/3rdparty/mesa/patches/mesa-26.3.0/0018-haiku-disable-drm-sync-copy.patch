@@ -1,0 +1,12 @@
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -925,7 +925,9 @@
+ 
+    device->vk.check_status = device->kmd_backend->device_check_status;
+ 
++#ifndef ANV_USE_RENKUOS_DISCOVERY
+    device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
++#endif
+    device->vk.command_buffer_ops = &anv_cmd_buffer_ops;
+ 
+    if (physical_device->info.is_virtio)

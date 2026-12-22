@@ -1,0 +1,36 @@
+--- a/src/intel/vulkan/anv_nir_lower_driver_values.c
++++ b/src/intel/vulkan/anv_nir_lower_driver_values.c
+@@ -28,3 +28,33 @@
++#if defined(ANV_USE_RENKUOS_DISCOVERY)
++   /* A small vertex constant table can stay in the program as immediates.
++    * The offset above includes the base and the normal unsigned clamp.
++    * Require both the dynamic offset and the last valid start to be
++    * aligned so every possible load selects one complete pair of dwords.
++    */
++   if (b->shader->info.stage == MESA_SHADER_VERTEX &&
++       intrin->def.num_components == 2 && intrin->def.bit_size == 32 &&
++       offset->bit_size == 32 && b->shader->constant_data &&
++       b->shader->constant_data_size > load_size &&
++       b->shader->constant_data_size <= 64 &&
++       nir_intrinsic_base(intrin) % load_size == 0 &&
++       nir_intrinsic_align(intrin) >= load_size &&
++       max_offset % load_size == 0) {
++      const uint8_t *bytes = b->shader->constant_data;
++      nir_def *value = NULL;
++      for (unsigned i = 0; i <= max_offset; i += load_size) {
++         uint32_t words[2];
++         memcpy(words, bytes + i, sizeof(words));
++         nir_def *pair = nir_imm_uvec2_intN(b, words[0], words[1], 32);
++         value = i == 0 ? pair :
++            nir_bcsel(b, nir_ieq_imm(b, offset, i), pair, value);
++      }
++      nir_def_replace(&intrin->def, value);
++      if (ANV_DEBUG(SHADER_DUMP))
++         fprintf(stderr, "RENKUOS_ANV_PATCH_0082_VERTEX_CONSTANT_SELECT\n");
++      return true;
++   }
++#endif
++
+    nir_def *const_data_addr = nir_pack_64_2x32_split(b,
+       nir_iadd(b,
+          nir_load_reloc_const_intel(b, INTEL_SHADER_RELOC_CONST_DATA_ADDR_LOW),

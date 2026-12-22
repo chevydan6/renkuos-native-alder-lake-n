@@ -1,0 +1,33 @@
+--- a/src/vulkan/runtime/vk_image.h
++++ b/src/vulkan/runtime/vk_image.h
+@@ -80,7 +80,7 @@
+    /* wsi_image_create_info::scanout */
+    bool wsi_legacy_scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_HAIKU
+    /* VK_EXT_drm_format_modifier
+     *
+     * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -558,7 +558,8 @@
+       .EXT_extended_dynamic_state2           = true,
+       .EXT_extended_dynamic_state3           = true,
+       .EXT_external_memory_acquire_unmodified = true,
+-      .EXT_external_memory_dma_buf           = true,
++      .EXT_external_memory_dma_buf           =
++         device->info.kmd_type != INTEL_KMD_TYPE_RENKUOS,
+       .EXT_external_memory_host              = device->info.has_userptr_uapi,
+       .EXT_fragment_shader_interlock         = true,
+       .EXT_global_priority                   = device->max_context_priority >=
+@@ -571,7 +572,8 @@
+       .EXT_host_query_reset                  = true,
+       .EXT_image_2d_view_of_3d               = true,
+       .EXT_image_compression_control         = device->expose_compression_control,
+-      .EXT_image_drm_format_modifier         = true,
++      .EXT_image_drm_format_modifier         =
++         device->info.kmd_type != INTEL_KMD_TYPE_RENKUOS,
+       .EXT_image_robustness                  = true,
+       .EXT_image_sliced_view_of_3d           = true,
+       .EXT_image_view_min_lod                = true,

@@ -1,0 +1,188 @@
+--- a/src/intel/vulkan/anv_kmd_backend.h
++++ b/src/intel/vulkan/anv_kmd_backend.h
+@@ -44,6 +44,7 @@
+ struct anv_async_submit;
+ struct anv_utrace_submit;
+ struct anv_sparse_submission;
++struct intel_render_vm_null_range;
+ 
+ enum anv_vm_bind_op {
+    /* bind vma specified in anv_vm_bind */
+@@ -170,3 +171,8 @@
+ const struct anv_kmd_backend *anv_renkuos_kmd_backend_get(void);
+ uint32_t anv_renkuos_backend_operation_mask(void);
+ bool anv_renkuos_alloc_flags_supported(enum anv_bo_alloc_flags alloc_flags);
++bool anv_renkuos_prepare_null_range(
++   const struct anv_sparse_submission *submit,
++   enum anv_vm_bind_flags flags,
++   struct intel_render_vm_null_range *request,
++   bool *is_bind);
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -139,17 +139,68 @@
+    return (void *)(uintptr_t)request.address;
+ }
+ 
++bool
++anv_renkuos_prepare_null_range(
++   const struct anv_sparse_submission *submit,
++   enum anv_vm_bind_flags flags,
++   struct intel_render_vm_null_range *request,
++   bool *is_bind)
++{
++   const uint64_t address_limit = UINT64_C(1) << 48;
++
++   if (request != NULL)
++      *request = (struct intel_render_vm_null_range) { 0 };
++   if (is_bind != NULL)
++      *is_bind = false;
++
++   if (submit == NULL || request == NULL || is_bind == NULL ||
++       submit->queue != NULL || submit->binds == NULL ||
++       submit->binds_len != 1 || submit->binds_capacity < 1 ||
++       submit->wait_count != 0 || submit->signal_count != 0 ||
++       (flags != ANV_VM_BIND_FLAG_NONE &&
++        flags != ANV_VM_BIND_FLAG_SIGNAL_BIND_TIMELINE))
++      return false;
++
++   const struct anv_vm_bind *bind = &submit->binds[0];
++   if (bind->bo != NULL || bind->bo_offset != 0 ||
++       (bind->op != ANV_VM_BIND && bind->op != ANV_VM_UNBIND) ||
++       bind->size != INTEL_RENDER_VM_NULL_RANGE_SIZE ||
++       (bind->address & (INTEL_RENDER_VM_NULL_RANGE_ALIGNMENT - 1)) != 0 ||
++       bind->address >= address_limit ||
++       bind->size > address_limit - bind->address)
++      return false;
++
++   *request = (struct intel_render_vm_null_range) {
++      .struct_size = sizeof(*request),
++      .abi_version = INTEL_RENDER_ABI_VERSION_1,
++      .gpu_address = bind->address,
++      .size = bind->size,
++   };
++   *is_bind = bind->op == ANV_VM_BIND;
++   return true;
++}
++
+ static VkResult
+ renkuos_vm_bind(struct anv_device *device,
+                 struct anv_sparse_submission *submit,
+                 enum anv_vm_bind_flags flags)
+ {
+-   (void)device;
+-   (void)submit;
+-   (void)flags;
++   struct intel_render_vm_null_range request;
++   bool is_bind;
++   if (device == NULL ||
++       !anv_renkuos_prepare_null_range(submit, flags, &request, &is_bind))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   const uint32_t opcode = is_bind ? INTEL_RENDER_IOCTL_VM_BIND_NULL :
++                                     INTEL_RENDER_IOCTL_VM_UNBIND_NULL;
++   status_t status = ioctl(device->fd, opcode, &request, sizeof(request));
++   if (status == B_OK)
++      return VK_SUCCESS;
++   if (status == B_NO_MEMORY)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-   /* Sparse resource binds are not implemented by the native kernel ABI. */
+-   return VK_ERROR_FEATURE_NOT_PRESENT;
++   /* Only ANV's exact null-initialized heap is implemented here. */
++   return VK_ERROR_DEVICE_LOST;
+ }
+ 
+ static VkResult
+--- a/src/intel/vulkan/tests/anv_renkuos_backend_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+@@ -7,6 +7,8 @@
+ #include "anv_renkuos_discovery.h"
+ #include "test_common.h"
+ 
++#include <RenderDevice.h>
++
+ void anv_renkuos_backend_test(void);
+ 
+ void
+@@ -43,4 +45,81 @@
+    ASSERT(anv_renkuos_alloc_flags_supported(shader_heap_flags));
+    ASSERT(!anv_renkuos_alloc_flags_supported(
+       shader_heap_flags | ANV_BO_ALLOC_EXTERNAL));
++
++   struct anv_vm_bind null_bind = {
++      .address = UINT64_C(64) << 30,
++      .size = INTEL_RENDER_VM_NULL_RANGE_SIZE,
++      .op = ANV_VM_BIND,
++   };
++   struct anv_sparse_submission sparse = {
++      .binds = &null_bind,
++      .binds_len = 1,
++      .binds_capacity = 1,
++   };
++   struct intel_render_vm_null_range request = {};
++   bool is_bind = false;
++
++   ASSERT(anv_renkuos_prepare_null_range(
++      &sparse, ANV_VM_BIND_FLAG_SIGNAL_BIND_TIMELINE, &request, &is_bind));
++   ASSERT(is_bind);
++   ASSERT(request.struct_size == sizeof(request));
++   ASSERT(request.abi_version == INTEL_RENDER_ABI_VERSION_1);
++   ASSERT(request.flags == 0);
++   ASSERT(request.reserved == 0);
++   ASSERT(request.gpu_address == null_bind.address);
++   ASSERT(request.size == INTEL_RENDER_VM_NULL_RANGE_SIZE);
++
++   null_bind.op = ANV_VM_UNBIND;
++   ASSERT(anv_renkuos_prepare_null_range(
++      &sparse, ANV_VM_BIND_FLAG_SIGNAL_BIND_TIMELINE, &request, &is_bind));
++   ASSERT(!is_bind);
++
++   null_bind.op = ANV_VM_BIND;
++   null_bind.address += 4096;
++   ASSERT(!anv_renkuos_prepare_null_range(
++      &sparse, ANV_VM_BIND_FLAG_NONE, &request, &is_bind));
++   ASSERT(request.struct_size == 0);
++   null_bind.address -= 4096;
++   null_bind.size -= INTEL_RENDER_VM_NULL_RANGE_ALIGNMENT;
++   ASSERT(!anv_renkuos_prepare_null_range(
++      &sparse, ANV_VM_BIND_FLAG_NONE, &request, &is_bind));
++   null_bind.size = INTEL_RENDER_VM_NULL_RANGE_SIZE;
++   null_bind.address = (UINT64_C(1) << 48) -
++                       INTEL_RENDER_VM_NULL_RANGE_ALIGNMENT;
++   ASSERT(!anv_renkuos_prepare_null_range(
++      &sparse, ANV_VM_BIND_FLAG_NONE, &request, &is_bind));
++   null_bind.address = UINT64_C(64) << 30;
++
++   null_bind.op = ANV_VM_UNBIND_ALL;
++   ASSERT(!anv_renkuos_prepare_null_range(
++      &sparse, ANV_VM_BIND_FLAG_NONE, &request, &is_bind));
++   null_bind.op = ANV_VM_BIND;
++
++   null_bind.bo = (struct anv_bo *)(uintptr_t)1;
++   ASSERT(!anv_renkuos_prepare_null_range(
++      &sparse, ANV_VM_BIND_FLAG_NONE, &request, &is_bind));
++   null_bind.bo = NULL;
++   null_bind.bo_offset = 4096;
++   ASSERT(!anv_renkuos_prepare_null_range(
++      &sparse, ANV_VM_BIND_FLAG_NONE, &request, &is_bind));
++   null_bind.bo_offset = 0;
++
++   sparse.wait_count = 1;
++   ASSERT(!anv_renkuos_prepare_null_range(
++      &sparse, ANV_VM_BIND_FLAG_NONE, &request, &is_bind));
++   sparse.wait_count = 0;
++   sparse.signal_count = 1;
++   ASSERT(!anv_renkuos_prepare_null_range(
++      &sparse, ANV_VM_BIND_FLAG_NONE, &request, &is_bind));
++   sparse.signal_count = 0;
++   sparse.binds_len = 2;
++   ASSERT(!anv_renkuos_prepare_null_range(
++      &sparse, ANV_VM_BIND_FLAG_NONE, &request, &is_bind));
++   sparse.binds_len = 1;
++   sparse.queue = (struct anv_queue *)(uintptr_t)1;
++   ASSERT(!anv_renkuos_prepare_null_range(
++      &sparse, ANV_VM_BIND_FLAG_NONE, &request, &is_bind));
++   sparse.queue = NULL;
++   ASSERT(!anv_renkuos_prepare_null_range(
++      &sparse, (enum anv_vm_bind_flags)2, &request, &is_bind));
+ }

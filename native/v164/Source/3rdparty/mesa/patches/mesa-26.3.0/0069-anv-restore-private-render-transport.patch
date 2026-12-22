@@ -1,0 +1,962 @@
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -169,11 +169,17 @@
+
+    table->device = device;
+
+-   /* Just make it 2GB up-front.  The Linux kernel won't actually back it
+-    * with pages until we either map and fault on one of them or we use
+-    * userptr and send a chunk of it off to the GPU.
++#ifdef __HAIKU__
++   /* The temporary file is backed by BFS, which reserves blocks on resize.
++    * Expand only to the extent used by the table's shared mappings.
++    */
++   table->fd = os_create_anonymous_file(0, "state table");
++#else
++   /* The Linux memory file can reserve its address range without allocating
++    * pages until we fault them in or pass them to the GPU.
+     */
+    table->fd = os_create_anonymous_file(BLOCK_POOL_MEMFD_SIZE, "state table");
++#endif
+    if (table->fd == -1)
+       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+
+@@ -221,6 +227,12 @@
+
+    *cleanup = ANV_STATE_TABLE_CLEANUP_INIT;
+
++#ifdef __HAIKU__
++   if (ftruncate(table->fd, size) != 0)
++      return vk_errorf(table->device, VK_ERROR_OUT_OF_HOST_MEMORY,
++                       "state table resize to %u bytes failed: %m", size);
++#endif
++
+    /* Just leak the old map until we destroy the pool.  We can't munmap it
+     * without races or imposing locking on the block allocate fast path. On
+     * the whole the leaked maps adds up to less than the size of the
+@@ -293,6 +305,9 @@
+    close(table->fd);
+ }
+
++/* Higher than any representable state table capacity. */
++#define ANV_STATE_TABLE_FAILED UINT32_MAX
++
+ VkResult
+ anv_state_table_add(struct anv_state_table *table, uint32_t *idx,
+                     uint32_t count)
+@@ -302,12 +317,19 @@
+
+    assert(idx);
+
+-   while(1) {
++   while (true) {
++      if (__atomic_load_n(&table->state.end, __ATOMIC_ACQUIRE) ==
++          ANV_STATE_TABLE_FAILED)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++
+       state.u64 = __sync_fetch_and_add(&table->state.u64, count);
++      if (state.end == ANV_STATE_TABLE_FAILED)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++
+       if (state.next + count <= state.end) {
+          assert(table->map);
+          struct anv_free_entry *entry = &table->map[state.next];
+-         for (int i = 0; i < count; i++) {
++         for (uint32_t i = 0; i < count; i++) {
+             entry[i].state.idx = state.next + i;
+          }
+          *idx = state.next;
+@@ -321,8 +343,16 @@
+          new.next = state.next + count;
+          do {
+             result = anv_state_table_grow(table);
+-            if (result != VK_SUCCESS)
++            if (result != VK_SUCCESS) {
++               /* Invalidate the pending reservations and wake threads
++                * waiting for this growth. Existing entries stay mapped.
++                */
++               new.next = state.next;
++               new.end = ANV_STATE_TABLE_FAILED;
++               __atomic_store_n(&table->state.u64, new.u64, __ATOMIC_RELEASE);
++               anv_allocator_wake_u32(&table->state.end);
+                return result;
++            }
+             new.end = table->size / ANV_STATE_ENTRY_SIZE;
+          } while (new.end < new.next);
+
+@@ -827,9 +857,12 @@
+    assert(chunk_offset % block_size == 0);
+
+    uint32_t st_idx;
+-   UNUSED VkResult result = anv_state_table_add(&pool->table, &st_idx, count);
+-   assert(result == VK_SUCCESS);
+-   for (int i = 0; i < count; i++) {
++   VkResult result = anv_state_table_add(&pool->table, &st_idx, count);
++   /* Chunks without metadata stay reserved until pool teardown. */
++   if (result != VK_SUCCESS)
++      return;
++
++   for (uint32_t i = 0; i < count; i++) {
+       /* update states that were added back to the state table */
+       struct anv_state *state_i = anv_state_table_get(&pool->table,
+                                                       st_idx + i);
+@@ -985,9 +1018,10 @@
+       return ANV_STATE_NULL;
+
+    /* Every time we allocate a new state, add it to the state pool */
+-   uint32_t idx = 0;
++   uint32_t idx;
+    result = anv_state_table_add(&pool->table, &idx, 1);
+-   assert(result == VK_SUCCESS);
++   if (result != VK_SUCCESS)
++      return ANV_STATE_NULL;
+
+    state = anv_state_table_get(&pool->table, idx);
+    state->offset = pool->start_offset + offset;
+@@ -1938,6 +1972,14 @@
+    assert(!bo->from_host_ptr);
+    assert(size > 0);
+
++   if (device->info->kmd_type == INTEL_KMD_TYPE_RENKUOS &&
++       (offset > bo->size || size > bo->size - offset))
++      return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
++                       "BO map range exceeds logical allocation size");
++
++   const uint64_t logical_offset = offset;
++   const size_t logical_size = size;
++
+    struct anv_bo *real = anv_bo_get_real(bo);
+    uint64_t offset_adjustment = 0;
+    if (real != bo) {
+@@ -1958,14 +2000,26 @@
+       assert((offset & (page_size - 1)) == 0);
+    }
+
+-   void *map = device->kmd_backend->gem_mmap(device, bo, offset, size, placed_addr);
++   void *map = device->kmd_backend->gem_mmap(device, bo, offset, size,
++                                              placed_addr, logical_offset,
++                                              logical_size);
+    if (unlikely(map == MAP_FAILED))
+       return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED, "mmap failed: %m");
+
+    assert(placed_addr == NULL || map == placed_addr);
+
++   /* RenkuOS returns the logical pointer recorded by its unmap token.
++    * The page offset was already included by renkuos_gem_mmap().
++    */
++   if (device->info->kmd_type == INTEL_KMD_TYPE_RENKUOS)
++      offset_adjustment = 0;
++
+    assert(map != NULL);
+-   VG(VALGRIND_MALLOCLIKE_BLOCK(map, size, 0, 1));
++   if (device->kmd_backend->gem_munmap != NULL)
++      VG(VALGRIND_MALLOCLIKE_BLOCK(map + offset_adjustment,
++                                   logical_size, 0, 1));
++   else
++      VG(VALGRIND_MALLOCLIKE_BLOCK(map, size, 0, 1));
+
+    if (map_out)
+       *map_out = map + offset_adjustment;
+@@ -1981,6 +2035,15 @@
+ {
+    assert(!bo->from_host_ptr);
+
++   if (device->kmd_backend->gem_munmap != NULL) {
++      VkResult result = device->kmd_backend->gem_munmap(device, bo, map,
++                                                         map_size, replace);
++      if (result != VK_SUCCESS)
++         return result;
++      VG(VALGRIND_FREELIKE_BLOCK(map, 0));
++      return VK_SUCCESS;
++   }
++
+    struct anv_bo *real = anv_bo_get_real(bo);
+    if (real != bo) {
+       const uint64_t page_size = device->physical->page_size;
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -970,6 +970,7 @@
+    list_inithead(&device->image_private_objects);
+
+    simple_mtx_init(&device->mutex, mtx_plain);
++   simple_mtx_init(&device->renkuos_map_mutex, mtx_plain);
+
+    if (mtx_init(&device->fault.mutex, mtx_plain) != thrd_success) {
+       result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+@@ -1448,6 +1449,7 @@
+  fail_fault_mutex:
+    mtx_destroy(&device->fault.mutex);
+  fail_mutex:
++   simple_mtx_destroy(&device->renkuos_map_mutex);
+    simple_mtx_destroy(&device->mutex);
+    anv_device_finish_vma_heaps(device);
+  fail_queues_alloc:
+@@ -1585,6 +1587,8 @@
+    anv_slab_bo_deinit(device);
+    anv_bo_cache_finish(&device->bo_cache);
+
++   simple_mtx_destroy(&device->renkuos_map_mutex);
++
+    anv_device_finish_vma_heaps(device);
+
+    u_cnd_monotonic_destroy(&device->fault.lost_cnd);
+@@ -1642,7 +1646,11 @@
+    if (alloc_flags & ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL)
+       return &device->vma_dynamic_visible;
+
+-   if (alloc_flags & ANV_BO_ALLOC_NULL_INITIALIZED_HEAP)
++   /* RenkuOS keeps its null range reserved. User batch BOs stage commands
++    * for validation; the render owner executes from its own mapped image.
++    */
++   if ((alloc_flags & ANV_BO_ALLOC_NULL_INITIALIZED_HEAP) &&
++       device->info->kmd_type != INTEL_KMD_TYPE_RENKUOS)
+       return &device->vma_null_initialized;
+
+    return &device->vma_hi;
+--- a/src/intel/vulkan/anv_gem_stubs.c
++++ b/src/intel/vulkan/anv_gem_stubs.c
+@@ -51,8 +51,11 @@
+
+ static void *
+ stub_gem_mmap(struct anv_device *device, struct anv_bo *bo, uint64_t offset,
+-              uint64_t size, void *placed_addr)
++              uint64_t size, void *placed_addr, uint64_t logical_offset,
++              size_t logical_size)
+ {
++   (void)logical_offset;
++   (void)logical_size;
+    return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, bo->gem_handle,
+                offset);
+ }
+--- a/src/intel/vulkan/anv_kmd_backend.h
++++ b/src/intel/vulkan/anv_kmd_backend.h
+@@ -135,7 +135,10 @@
+    void (*gem_close)(struct anv_device *device, struct anv_bo *bo);
+    /* Returns MAP_FAILED on error */
+    void *(*gem_mmap)(struct anv_device *device, struct anv_bo *bo,
+-                     uint64_t offset, uint64_t size, void *placed_addr);
++                     uint64_t offset, uint64_t size, void *placed_addr,
++                     uint64_t logical_offset, size_t logical_size);
++   VkResult (*gem_munmap)(struct anv_device *device, struct anv_bo *bo,
++                          void *map, size_t size, bool replace);
+
+    /*
+     * Bind things however you want.
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -502,13 +502,13 @@
+       .KHR_shader_untyped_pointers           = true,
+       .KHR_spirv_1_4                         = true,
+       .KHR_storage_buffer_storage_class      = true,
+-#ifdef ANV_USE_WSI_PLATFORM
+-      .KHR_swapchain                         = !device->renkuos_private_rcs ||
+-         debug_get_bool_option("RENKUOS_EXPERIMENTAL_WSI", false),
+-      .KHR_swapchain_maintenance1            = !device->renkuos_private_rcs ||
+-         debug_get_bool_option("RENKUOS_EXPERIMENTAL_WSI", false),
+-      .KHR_swapchain_mutable_format          = !device->renkuos_private_rcs ||
+-         debug_get_bool_option("RENKUOS_EXPERIMENTAL_WSI", false),
++#if DETECT_OS_HAIKU
++      .KHR_swapchain = device->renkuos_private_rcs &&
++                       debug_get_bool_option("RENKUOS_EXPERIMENTAL_WSI", false),
++#elif defined(ANV_USE_WSI_PLATFORM)
++      .KHR_swapchain                         = true,
++      .KHR_swapchain_maintenance1            = true,
++      .KHR_swapchain_mutable_format          = true,
+ #endif
+       .KHR_synchronization2                  = true,
+       .KHR_timeline_semaphore                = true,
+@@ -3442,7 +3442,7 @@
+    devinfo.kmd_type = INTEL_KMD_TYPE_RENKUOS;
+    devinfo.has_context_isolation =
+       anv_renkuos_context_isolation_supported(render_info);
+-   const bool private_rcs = anv_renkuos_validated_rcs_supported(render_info);
++   const bool private_rcs = anv_renkuos_private_rcs_supported(render_info);
+    if (devinfo.ver < 9 || devinfo.ver > 30 ||
+        (!devinfo.has_context_isolation && !private_rcs)) {
+       result = VK_ERROR_INCOMPATIBLE_DRIVER;
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -422,6 +422,8 @@
+                                                   ANV_BO_ALLOC_CAPTURE |       \
+                                                   ANV_BO_ALLOC_NULL_INITIALIZED_HEAP)
+
++struct anv_renkuos_map_token;
++
+ struct anv_bo {
+    const char *name;
+
+@@ -488,6 +490,11 @@
+
+    /** True if this BO is mapped in the GTT (only used for RMV) */
+    bool gtt_mapped:1;
++
++   void *renkuos_map_base;
++   uint64_t renkuos_map_size;
++   uint32_t renkuos_map_refcount;
++   struct anv_renkuos_map_token *renkuos_map_tokens;
+ };
+
+ /* If bo is a slab, return the real/slab_parent bo */
+@@ -2704,6 +2711,8 @@
+     };
+     int                                         fd;
+
++    simple_mtx_t                                renkuos_map_mutex;
++
+     simple_mtx_t                                vma_mutex;
+     struct util_vma_heap                        vma_lo;
+     struct util_vma_heap                        vma_hi;
+--- a/src/intel/vulkan/anv_renkuos_discovery.c
++++ b/src/intel/vulkan/anv_renkuos_discovery.c
+@@ -18,6 +18,7 @@
+ #include <dirent.h>
+ #include <fcntl.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
+ #include <unistd.h>
+@@ -100,6 +101,9 @@
+    if (directory == NULL)
+       return VK_SUCCESS;
+
++   const char *opt_in = getenv("RENKUOS_PRIVATE_RCS");
++   const uint32_t query = opt_in != NULL && strcmp(opt_in, "1") == 0 ?
++      INTEL_RENDER_IOCTL_QUERY_PRIVATE_RCS : INTEL_RENDER_IOCTL_QUERY_DEVICE;
+    struct dirent *entry;
+    while ((entry = readdir(directory)) != NULL) {
+       if (strncmp(entry->d_name, ANV_RENKUOS_NODE_PREFIX,
+@@ -120,9 +124,17 @@
+          .struct_size = sizeof(info),
+          .abi_version = INTEL_RENDER_ABI_VERSION_1,
+       };
+-      status_t status = ioctl(fd, INTEL_RENDER_IOCTL_QUERY_DEVICE,
++      status_t status = ioctl(fd, query,
+                               &info, sizeof(info));
+-      if (status == B_OK) {
++      if (getenv("RENKUOS_ANV_TRACE") != NULL) {
++         fprintf(stderr, "RENKUOS_ANV_PATCH_0069_PRIVATE_TRANSPORT query=%#x "
++                 "status=%d vendor=%#x device=%#x caps=%#x engines=%#x\n",
++                 query, (int)status, info.vendor_id, info.device_id,
++                 info.capabilities, info.engine_mask);
++      }
++      if (status == B_OK &&
++          ((query == INTEL_RENDER_IOCTL_QUERY_PRIVATE_RCS) ==
++           anv_renkuos_private_rcs_supported(&info))) {
+          struct anv_renkuos_candidate candidate = {
+             .path = path,
+          };
+--- a/src/intel/vulkan/genX_cmd_draw.c
++++ b/src/intel/vulkan/genX_cmd_draw.c
+@@ -1129,6 +1129,19 @@
+    UNUSED struct anv_cmd_graphics_state *gfx = &cmd_buffer->state.gfx;
+    UNUSED struct anv_gfx_dynamic_state *hw_state = &gfx->dyn_state;
+
++#if defined(__HAIKU__) && GFX_VERx10 == 120
++   /* The private queue starts each draw batch in a fresh render context.
++    * Program the full drawing rectangle here as well as at device init.
++    * The draw's viewport and scissor still constrain rasterization.
++    */
++   if (device->physical->renkuos_private_rcs) {
++      anv_batch_emit(&cmd_buffer->batch, GENX(3DSTATE_DRAWING_RECTANGLE), rect) {
++         rect.ClippedDrawingRectangleXMax = UINT16_MAX;
++         rect.ClippedDrawingRectangleYMax = UINT16_MAX;
++      }
++   }
++#endif
++
+    struct mi_builder b;
+    if (ANV_DEBUG(SHADER_HASH)) {
+       mi_builder_init(&b, device->info, &cmd_buffer->batch);
+--- a/src/intel/vulkan/genX_gfx_state.c
++++ b/src/intel/vulkan/genX_gfx_state.c
+@@ -2893,7 +2893,9 @@
+
+    if (IS_DIRTY(VF_STATISTICS)) {
+       anv_gfx_pack(vfs, GENX(3DSTATE_VF_STATISTICS), vfs) {
+-         vfs.StatisticsEnable = true;
++         /* The private owner admits only the disabled VF statistic packet. */
++         vfs.StatisticsEnable =
++            pdevice->vk.supported_features.pipelineStatisticsQuery;
+       }
+    }
+
+--- a/src/intel/vulkan/i915/anv_kmd_backend.c
++++ b/src/intel/vulkan/i915/anv_kmd_backend.c
+@@ -280,8 +280,11 @@
+
+ static void *
+ i915_gem_mmap(struct anv_device *device, struct anv_bo *bo, uint64_t offset,
+-              uint64_t size, void *placed_addr)
++              uint64_t size, void *placed_addr, uint64_t logical_offset,
++              size_t logical_size)
+ {
++   (void)logical_offset;
++   (void)logical_size;
+    const uint32_t flags = mmap_calc_flags(device, bo);
+
+    if (likely(device->physical->info.has_mmap_offset))
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -4,18 +4,46 @@
+
+ #include "anv_kmd_backend.h"
+ #include "anv_private.h"
++
++struct anv_renkuos_map_token {
++   struct anv_renkuos_map_token *next;
++   uint64_t logical_bo_offset;
++   uint64_t logical_bo_size;
++   void *map;
++   size_t size;
++};
+ #include "anv_renkuos_discovery.h"
+
+ #include <RenderDevice.h>
+ #include <SupportDefs.h>
+
++#include <errno.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <inttypes.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <string.h>
+ #include <unistd.h>
+ #include "util/os_time.h"
++#include "util/u_debug.h"
++
++static status_t
++renkuos_render_ioctl(int fd, uint32_t opcode, void *request, size_t size)
++{
++   const bool trace = debug_get_bool_option("RENKUOS_ANV_TRACE", false);
++   if (trace)
++      fprintf(stderr, "RenkuOS ANV ioctl opcode=0x%08"PRIx32" begin\n", opcode);
++
++   const status_t raw_status = ioctl(fd, opcode, request, size);
++   /* Haiku's libc returns -1 and places the native kernel status in errno. */
++   const status_t status = raw_status == -1 ? errno : raw_status;
++
++   if (trace)
++      fprintf(stderr, "RenkuOS ANV ioctl opcode=0x%08"PRIx32
++                      " end status=%"PRId32"\n", opcode, status);
++   return status;
++}
+
+ bool
+ anv_renkuos_prepare_queue_submit(uint64_t queue_handle,
+@@ -170,7 +198,8 @@
+        info->vendor_id != 0x8086 ||
+        info->device_id != INTEL_RENDER_N100_DEVICE_ID ||
+        info->graphics_generation != 12 ||
+-       (info->capabilities & required_capabilities) != required_capabilities ||
++       (!anv_renkuos_private_rcs_supported(info) &&
++        (info->capabilities & required_capabilities) != required_capabilities) ||
+        (info->engine_mask & INTEL_RENDER_ENGINE_RENDER) == 0)
+       return false;
+
+@@ -197,6 +226,9 @@
+     * physical memory size or BAR aperture.
+     */
+    info->gtt_size = UINT64_C(1) << 48;
++
++   /* RenkuOS RenderDevice VM bindings have 4 KiB GPU page granularity. */
++   info->mem_alignment = 4096;
+    info->mem.use_class_instance = false;
+    info->mem.sram.mem.klass = 0;
+    info->mem.sram.mem.instance = 0;
+@@ -274,24 +306,15 @@
+       .struct_size = sizeof(request),
+       .abi_version = INTEL_RENDER_ABI_VERSION_1,
+    };
+-   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_QUERY_DEVICE,
+-                           &request, sizeof(request));
++   const bool private_rcs = device->physical->renkuos_private_rcs;
++   const uint32_t query = private_rcs ? INTEL_RENDER_IOCTL_QUERY_PRIVATE_RCS :
++      INTEL_RENDER_IOCTL_QUERY_DEVICE;
++   status_t status = renkuos_render_ioctl(device->fd, query, &request, sizeof(request));
+    if (status != B_OK)
+       return renkuos_status_to_vk_result(status);
+
+-   const uint32_t required = INTEL_RENDER_CAP_CPU_BUFFER_OBJECTS |
+-                             INTEL_RENDER_CAP_VM_BIND |
+-                             INTEL_RENDER_CAP_RCS_CONTEXT_ISOLATION;
+-   if (request.struct_size < sizeof(request) ||
+-       request.abi_version != INTEL_RENDER_ABI_VERSION_1 ||
+-       request.vendor_id != 0x8086 ||
+-       request.device_id != INTEL_RENDER_N100_DEVICE_ID ||
+-       request.graphics_generation != 12 ||
+-       (request.capabilities & required) != required ||
+-       (request.engine_mask & INTEL_RENDER_ENGINE_RENDER) == 0)
+-      return VK_ERROR_INCOMPATIBLE_DRIVER;
+-
+-   if (!anv_renkuos_device_session_is_supported(&request))
++   if (private_rcs != anv_renkuos_private_rcs_supported(&request) ||
++       !anv_renkuos_device_session_is_supported(&request))
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
+
+    return VK_SUCCESS;
+@@ -391,11 +414,79 @@
+                                          &request))
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+
+-   status_t status = ioctl(queue->device->fd, INTEL_RENDER_IOCTL_QUEUE_SUBMIT,
+-                           &request, sizeof(request));
++   if (!queue->device->physical->renkuos_private_rcs) {
++      status_t status = renkuos_render_ioctl(queue->device->fd,
++         INTEL_RENDER_IOCTL_QUEUE_SUBMIT, &request, sizeof(request));
++      VkResult result = renkuos_status_to_vk_result(status);
++      if (result != VK_SUCCESS)
++         return result;
++      return request.sequence != 0 ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
++   }
++
++   const struct anv_address scratch = queue->device->workaround_address;
++   if (scratch.bo == NULL || scratch.bo->gem_handle == 0)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   struct intel_render_queue_scratch_submit scratch_request = {
++      .struct_size = sizeof(scratch_request),
++      .abi_version = request.abi_version,
++      .queue_handle = request.queue_handle,
++      .command_buffer_handle = request.command_buffer_handle,
++      .command_offset = request.command_offset,
++      .command_size = request.command_size,
++      .scratch_buffer_handle = scratch.bo->gem_handle,
++      .scratch_offset = scratch.offset,
++   };
++   status_t status = renkuos_render_ioctl(queue->device->fd,
++      INTEL_RENDER_IOCTL_QUEUE_SUBMIT_SCRATCH, &scratch_request,
++      sizeof(scratch_request));
++   request.failure_stage = scratch_request.failure_stage;
++   request.sequence = scratch_request.sequence;
+    VkResult result = renkuos_status_to_vk_result(status);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      struct intel_render_queue_failure_info failure = {
++         .struct_size = sizeof(failure),
++         .abi_version = INTEL_RENDER_ABI_VERSION_1,
++         .queue_handle = request.queue_handle,
++      };
++      const status_t info_status = renkuos_render_ioctl(queue->device->fd,
++         INTEL_RENDER_IOCTL_QUEUE_FAILURE_INFO, &failure, sizeof(failure));
++      mesa_loge("RenkuOS ANV: submit status=%"PRId32" stage=%"PRIu32
++                " bytes=%"PRIu64" info_status=%"PRId32,
++                status, request.failure_stage, command_size,
++                info_status);
++      if (info_status == B_OK && failure.struct_size == sizeof(failure) &&
++          failure.abi_version == INTEL_RENDER_ABI_VERSION_1 &&
++          failure.queue_handle == request.queue_handle &&
++          failure.failure_stage == request.failure_stage &&
++          (failure.flags & INTEL_RENDER_QUEUE_FAILURE_INFO_STATUS_VALID)) {
++         mesa_loge("RenkuOS ANV: failure flags=%"PRIx32
++                   " operation_status=%"PRId32" result=%"PRId32
++                   " result_kind=%"PRIu32" detail_kind=%"PRIu32
++                   " detail0=%"PRIu64" detail1=%"PRIu64
++                   " cleanup_stage=%"PRIu32" cleanup_status=%"PRId32,
++                   failure.flags, failure.operation_status,
++                   failure.operation_result, failure.result_kind,
++                   failure.detail_kind, failure.detail0, failure.detail1,
++                   failure.cleanup_stage, failure.cleanup_status);
++      }
++      if (bo->map != NULL && debug_get_bool_option("RENKUOS_ANV_TRACE", false)) {
++         const uint32_t *words = (const uint32_t *)
++            ((const uint8_t *)bo->map + command_offset);
++         /* Queue preparation bounds command_size by the private ABI limit
++          * and the mapped BO. Retain the whole failing batch for diagnosis.
++          */
++         const unsigned count = command_size / sizeof(*words);
++         for (unsigned i = 0; i < count; i++) {
++            if (i % 8 == 0)
++               fprintf(stderr, "RenkuOS ANV command dword=%u:", i);
++            fprintf(stderr, " %08"PRIx32, words[i]);
++            if (i % 8 == 7 || i + 1 == count)
++               fputc('\n', stderr);
++         }
++      }
+       return result;
++   }
+
+    /* The private ABI returns only after the owner has proved completion and
+     * retirement. A missing completion sequence is therefore a broken ABI. */
+@@ -416,7 +507,7 @@
+       .struct_size = sizeof(request),
+       .abi_version = INTEL_RENDER_ABI_VERSION_1,
+    };
+-   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_QUEUE_CREATE,
++   status_t status = renkuos_render_ioctl(device->fd, INTEL_RENDER_IOCTL_QUEUE_CREATE,
+                            &request, sizeof(request));
+    VkResult result = renkuos_status_to_vk_result(status);
+    if (result != VK_SUCCESS)
+@@ -439,7 +530,7 @@
+       .abi_version = INTEL_RENDER_ABI_VERSION_1,
+       .queue_handle = queue->renkuos_queue_handle,
+    };
+-   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_QUEUE_DESTROY,
++   status_t status = renkuos_render_ioctl(device->fd, INTEL_RENDER_IOCTL_QUEUE_DESTROY,
+                            &request, sizeof(request));
+    if (status != B_OK)
+       mesa_loge("RenkuOS ANV: queue destroy failed: %"PRId32, status);
+@@ -594,7 +685,7 @@
+       .abi_version = INTEL_RENDER_ABI_VERSION_1,
+       .size = size,
+    };
+-   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_CREATE,
++   status_t status = renkuos_render_ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_CREATE,
+                            &request, sizeof(request));
+    if (status != B_OK)
+       return 0;
+@@ -609,7 +700,7 @@
+             .abi_version = INTEL_RENDER_ABI_VERSION_1,
+             .handle = request.handle,
+          };
+-         ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_DESTROY,
++         renkuos_render_ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_DESTROY,
+                &destroy, sizeof(destroy));
+       }
+       return 0;
+@@ -639,17 +730,33 @@
+       .abi_version = INTEL_RENDER_ABI_VERSION_1,
+       .handle = bo->gem_handle,
+    };
+-   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_VM_UNBIND,
++   status_t status = renkuos_render_ioctl(device->fd, INTEL_RENDER_IOCTL_VM_UNBIND,
+                            &request, sizeof(request));
+    if (!anv_renkuos_release_bo_vma_after_unbind(device, bo, status)) {
+-      mesa_loge("RenkuOS ANV: VM unbind before buffer destroy failed: %"PRId32,
+-                status);
++      mesa_loge("RenkuOS ANV: VM unbind before buffer destroy failed: %"PRId32
++                " handle=%"PRIu64" address=0x%"PRIx64" size=%"PRIu64,
++                status, request.handle, bo->offset, bo->actual_size);
+       return;
+    }
+
+-   ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_UNMAP,
++   status = renkuos_render_ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_UNMAP,
+          &request, sizeof(request));
+-   status = ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_DESTROY,
++   if (status != B_OK)
++      mesa_loge("RenkuOS ANV: buffer unmap during close failed: %"PRId32,
++                status);
++   simple_mtx_lock(&device->renkuos_map_mutex);
++   struct anv_renkuos_map_token *token = bo->renkuos_map_tokens;
++   while (token != NULL) {
++      struct anv_renkuos_map_token *next = token->next;
++      vk_free(&device->vk.alloc, token);
++      token = next;
++   }
++   bo->renkuos_map_tokens = NULL;
++   bo->renkuos_map_base = NULL;
++   bo->renkuos_map_size = 0;
++   bo->renkuos_map_refcount = 0;
++   simple_mtx_unlock(&device->renkuos_map_mutex);
++   status = renkuos_render_ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_DESTROY,
+                   &request, sizeof(request));
+    if (status != B_OK)
+       mesa_loge("RenkuOS ANV: buffer destroy failed: %"PRId32, status);
+@@ -657,36 +764,188 @@
+
+ static void *
+ renkuos_gem_mmap(struct anv_device *device, struct anv_bo *bo,
+-                 uint64_t offset, uint64_t size, void *placed_addr)
++                 uint64_t offset, uint64_t size, void *placed_addr,
++                 uint64_t logical_offset, size_t logical_size)
+ {
+-   if (device == NULL || bo == NULL || bo->gem_handle == 0 ||
+-       offset != 0 || size == 0 || size > bo->size || placed_addr != NULL)
++   if (device == NULL || bo == NULL || size == 0 || placed_addr != NULL ||
++       offset > UINT64_MAX - size)
++      return MAP_FAILED;
++
++   struct anv_bo *real = anv_bo_get_real(bo);
++   if (bo->offset < real->offset ||
++       bo->offset - real->offset > real->actual_size ||
++       bo->size > real->actual_size - (bo->offset - real->offset) ||
++       logical_offset > bo->size || logical_size > bo->size - logical_offset)
++      return MAP_FAILED;
++   uint64_t parent_offset = bo->offset - real->offset;
++   if (parent_offset > UINT64_MAX - logical_offset)
++      return MAP_FAILED;
++   uint64_t returned_offset = parent_offset + logical_offset;
++   if (returned_offset > UINT64_MAX - logical_size)
++      return MAP_FAILED;
++   uint64_t returned_end = returned_offset + logical_size;
++   uint64_t end = offset + size;
++   if (real->gem_handle == 0 || real->actual_size == 0 ||
++       end > real->actual_size || end > SIZE_MAX ||
++       returned_end > real->actual_size || returned_end > SIZE_MAX)
+       return MAP_FAILED;
+
++   simple_mtx_lock(&device->renkuos_map_mutex);
++   if (real->renkuos_map_refcount != 0) {
++      uintptr_t base = (uintptr_t)real->renkuos_map_base;
++      bool valid = real->renkuos_map_base != NULL &&
++                   real->renkuos_map_size >= end &&
++                   real->renkuos_map_size >= returned_end &&
++                   offset <= UINTPTR_MAX - base &&
++                   returned_offset <= UINTPTR_MAX - base &&
++                   real->renkuos_map_size <= UINTPTR_MAX - base &&
++                   real->renkuos_map_refcount != UINT32_MAX &&
++                   real->renkuos_map_tokens != NULL;
++      if (valid) {
++         struct anv_renkuos_map_token *token = vk_alloc(&device->vk.alloc,
++               sizeof(*token), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++         if (token == NULL) {
++            simple_mtx_unlock(&device->renkuos_map_mutex);
++            return MAP_FAILED;
++         }
++         token->logical_bo_offset = bo->offset - real->offset;
++         token->logical_bo_size = bo->size;
++         token->map = (void *)(base + returned_offset);
++         token->size = logical_size;
++         token->next = real->renkuos_map_tokens;
++         real->renkuos_map_tokens = token;
++         real->renkuos_map_refcount++;
++         void *map = token->map;
++         simple_mtx_unlock(&device->renkuos_map_mutex);
++         return map;
++      }
++      simple_mtx_unlock(&device->renkuos_map_mutex);
++      return MAP_FAILED;
++   }
++   if (real->renkuos_map_base != NULL || real->renkuos_map_size != 0 ||
++       real->renkuos_map_tokens != NULL) {
++      simple_mtx_unlock(&device->renkuos_map_mutex);
++      return MAP_FAILED;
++   }
++
++   struct anv_renkuos_map_token *token = vk_alloc(&device->vk.alloc,
++         sizeof(*token), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (token == NULL) {
++      simple_mtx_unlock(&device->renkuos_map_mutex);
++      return MAP_FAILED;
++   }
++
+    struct intel_render_buffer_map request = {
+       .struct_size = sizeof(request),
+       .abi_version = INTEL_RENDER_ABI_VERSION_1,
+-      .handle = bo->gem_handle,
++      .handle = real->gem_handle,
+    };
+-   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_MAP,
++   status_t status = renkuos_render_ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_MAP,
+                            &request, sizeof(request));
+-   if (status != B_OK)
++   if (status != B_OK) {
++      vk_free(&device->vk.alloc, token);
++      simple_mtx_unlock(&device->renkuos_map_mutex);
+       return MAP_FAILED;
++   }
+
+    if (request.area_id > INT32_MAX ||
+        request.address == 0 || request.address > UINTPTR_MAX ||
+-       request.size < size) {
++       request.size != real->actual_size || request.size < end ||
++       request.size > UINTPTR_MAX - (uintptr_t)request.address ||
++       offset > UINTPTR_MAX - (uintptr_t)request.address) {
+       struct intel_render_buffer_reference unmap = {
+          .struct_size = sizeof(unmap),
+          .abi_version = INTEL_RENDER_ABI_VERSION_1,
+-         .handle = bo->gem_handle,
++         .handle = real->gem_handle,
+       };
+-      ioctl(device->fd, INTEL_RENDER_IOCTL_BUFFER_UNMAP,
+-            &unmap, sizeof(unmap));
++      status_t unmap_status = renkuos_render_ioctl(device->fd,
++            INTEL_RENDER_IOCTL_BUFFER_UNMAP, &unmap, sizeof(unmap));
++      if (unmap_status != B_OK)
++         mesa_loge("RenkuOS ANV: failed to clean up invalid buffer map: %"PRId32,
++                   unmap_status);
++      vk_free(&device->vk.alloc, token);
++      simple_mtx_unlock(&device->renkuos_map_mutex);
+       return MAP_FAILED;
+    }
+
+-   return (void *)(uintptr_t)request.address;
++   real->renkuos_map_base = (void *)(uintptr_t)request.address;
++   real->renkuos_map_size = request.size;
++   real->renkuos_map_refcount = 1;
++   token->map = (void *)((uintptr_t)request.address + returned_offset);
++   token->logical_bo_offset = bo->offset - real->offset;
++   token->logical_bo_size = bo->size;
++   token->size = logical_size;
++   token->next = NULL;
++   real->renkuos_map_tokens = token;
++   void *map = token->map;
++   simple_mtx_unlock(&device->renkuos_map_mutex);
++   return map;
++}
++
++static VkResult
++renkuos_gem_munmap(struct anv_device *device, struct anv_bo *bo,
++                   void *map, size_t size, bool replace)
++{
++   if (device == NULL)
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   if (bo == NULL || map == NULL || size == 0 || replace)
++      return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
++
++   struct anv_bo *real = anv_bo_get_real(bo);
++   if (bo->offset < real->offset ||
++       bo->offset - real->offset > real->actual_size ||
++       bo->size > real->actual_size - (bo->offset - real->offset))
++      return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
++   uint64_t logical_bo_offset = bo->offset - real->offset;
++   simple_mtx_lock(&device->renkuos_map_mutex);
++   struct anv_renkuos_map_token **token_link = &real->renkuos_map_tokens;
++   while (*token_link != NULL &&
++          ((*token_link)->logical_bo_offset != logical_bo_offset ||
++           (*token_link)->logical_bo_size != bo->size ||
++           (*token_link)->map != map || (*token_link)->size != size))
++      token_link = &(*token_link)->next;
++   uintptr_t base = (uintptr_t)real->renkuos_map_base;
++   uintptr_t address = (uintptr_t)map;
++   bool valid = *token_link != NULL && real->renkuos_map_refcount != 0 &&
++                real->renkuos_map_base != NULL && address >= base &&
++                address - base <= real->renkuos_map_size &&
++                size <= real->renkuos_map_size - (address - base);
++   if (!valid) {
++      simple_mtx_unlock(&device->renkuos_map_mutex);
++      return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
++   }
++
++   if (real->renkuos_map_refcount > 1) {
++      struct anv_renkuos_map_token *token = *token_link;
++      *token_link = token->next;
++      real->renkuos_map_refcount--;
++      simple_mtx_unlock(&device->renkuos_map_mutex);
++      vk_free(&device->vk.alloc, token);
++      return VK_SUCCESS;
++   }
++
++   struct intel_render_buffer_reference request = {
++      .struct_size = sizeof(request),
++      .abi_version = INTEL_RENDER_ABI_VERSION_1,
++      .handle = real->gem_handle,
++   };
++   status_t status = renkuos_render_ioctl(device->fd,
++         INTEL_RENDER_IOCTL_BUFFER_UNMAP, &request, sizeof(request));
++   if (status == B_OK) {
++      struct anv_renkuos_map_token *token = *token_link;
++      *token_link = token->next;
++      real->renkuos_map_base = NULL;
++      real->renkuos_map_size = 0;
++      real->renkuos_map_refcount = 0;
++      simple_mtx_unlock(&device->renkuos_map_mutex);
++      vk_free(&device->vk.alloc, token);
++      return VK_SUCCESS;
++   }
++
++   mesa_loge("RenkuOS ANV: buffer unmap failed: %"PRId32" handle=%"PRIu32,
++             status, real->gem_handle);
++   simple_mtx_unlock(&device->renkuos_map_mutex);
++   return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
+ }
+
+ bool
+@@ -743,7 +1002,7 @@
+
+    const uint32_t opcode = is_bind ? INTEL_RENDER_IOCTL_VM_BIND_NULL :
+                                      INTEL_RENDER_IOCTL_VM_UNBIND_NULL;
+-   status_t status = ioctl(device->fd, opcode, &request, sizeof(request));
++   status_t status = renkuos_render_ioctl(device->fd, opcode, &request, sizeof(request));
+    if (status == B_OK)
+       return VK_SUCCESS;
+    if (status == B_NO_MEMORY)
+@@ -776,15 +1035,21 @@
+       .handle = bo->gem_handle,
+       .gpu_address = gpu_address,
+    };
+-   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_VM_BIND,
+-                           &request, sizeof(request));
++   if (debug_get_bool_option("RENKUOS_ANV_TRACE", false)) {
++      fprintf(stderr, "RenkuOS ANV VM_BIND name=%s handle=%"PRIu64
++                      " address=0x%"PRIx64" bytes=%"PRIu64" flags=0x%08"PRIx32"\n",
++              bo->name ? bo->name : "(unnamed)", request.handle, gpu_address,
++              bo->actual_size, request.flags);
++   }
++   status_t status = renkuos_render_ioctl(device->fd, INTEL_RENDER_IOCTL_VM_BIND,
++                                         &request, sizeof(request));
+    if (status == B_NO_MEMORY) {
+       struct intel_render_buffer_reference cleanup = {
+          .struct_size = sizeof(cleanup),
+          .abi_version = INTEL_RENDER_ABI_VERSION_1,
+          .handle = bo->gem_handle,
+       };
+-      ioctl(device->fd, INTEL_RENDER_IOCTL_VM_UNBIND,
++      renkuos_render_ioctl(device->fd, INTEL_RENDER_IOCTL_VM_UNBIND,
+             &cleanup, sizeof(cleanup));
+    }
+    return status == B_OK ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+@@ -804,7 +1069,7 @@
+       .abi_version = INTEL_RENDER_ABI_VERSION_1,
+       .handle = bo->gem_handle,
+    };
+-   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_VM_UNBIND,
++   status_t status = renkuos_render_ioctl(device->fd, INTEL_RENDER_IOCTL_VM_UNBIND,
+                            &request, sizeof(request));
+    return status == B_OK ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+ }
+@@ -823,7 +1088,8 @@
+ {
+    const struct anv_kmd_backend *backend =
+       anv_renkuos_kmd_backend_get();
+-   if (backend == NULL || backend->gem_create == NULL ||
++   if (backend == NULL || backend->gem_munmap == NULL ||
++       backend->gem_create == NULL ||
+        backend->gem_close == NULL || backend->gem_mmap == NULL ||
+        backend->bo_alloc_flags_to_bo_flags == NULL)
+       return 0;
+@@ -874,6 +1140,7 @@
+       .gem_create_userptr = renkuos_gem_create_userptr,
+       .gem_close = renkuos_gem_close,
+       .gem_mmap = renkuos_gem_mmap,
++      .gem_munmap = renkuos_gem_munmap,
+       .bo_alloc_flags_to_bo_flags = renkuos_bo_alloc_flags_to_bo_flags,
+       .vm_bind = renkuos_vm_bind,
+       .vm_bind_bo = renkuos_vm_bind_bo,
+--- a/src/intel/vulkan/tests/anv_renkuos_backend_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+@@ -251,6 +251,7 @@
+    ASSERT(anv_renkuos_init_uma_memory(&intel_info, UINT64_C(16) << 30,
+                                      UINT64_C(6) << 30));
+    ASSERT(intel_info.gtt_size == (UINT64_C(1) << 48));
++   ASSERT(intel_info.mem_alignment == 4096);
+    ASSERT(intel_info.mem.sram.mappable.size == (UINT64_C(16) << 30));
+    ASSERT(intel_info.mem.sram.mappable.free == (UINT64_C(6) << 30));
+    ASSERT(intel_info.mem.vram.mappable.size == 0);
+@@ -309,7 +310,7 @@
+    ASSERT(queue_request.struct_size == sizeof(queue_request));
+    ASSERT(queue_request.abi_version == INTEL_RENDER_ABI_VERSION_1);
+    ASSERT(queue_request.flags == 0);
+-   ASSERT(queue_request.failure_stage == 0);
++   ASSERT(queue_request.failure_stage == INTEL_RENDER_QUEUE_FAILURE_NONE);
+    ASSERT(queue_request.queue_handle == 7);
+    ASSERT(queue_request.command_buffer_handle == 11);
+    ASSERT(queue_request.command_offset == 4096);
+--- a/src/intel/vulkan/xe/anv_kmd_backend.c
++++ b/src/intel/vulkan/xe/anv_kmd_backend.c
+@@ -148,8 +148,11 @@
+
+ static void *
+ xe_gem_mmap(struct anv_device *device, struct anv_bo *bo, uint64_t offset,
+-            uint64_t size, void *placed_addr)
++            uint64_t size, void *placed_addr, uint64_t logical_offset,
++            size_t logical_size)
+ {
++   (void)logical_offset;
++   (void)logical_size;
+    struct drm_xe_gem_mmap_offset args = {
+       .handle = bo->gem_handle,
+    };
+--- a/src/vulkan/runtime/vk_image.c
++++ b/src/vulkan/runtime/vk_image.c
+@@ -111,7 +111,7 @@
+       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    image->wsi_legacy_scanout = wsi_info && wsi_info->scanout;
+
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_HAIKU
+    image->drm_format_mod = ((1ULL << 56) - 1) /* DRM_FORMAT_MOD_INVALID */;
+ #endif
+

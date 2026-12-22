@@ -1,0 +1,170 @@
+--- a/src/intel/vulkan/anv_shader.c
++++ b/src/intel/vulkan/anv_shader.c
+@@ -19,15 +19,19 @@
+    if (!ANV_DEBUG(SHADER_DUMP) && !INTEL_DEBUG(DEBUG_SHADERS_LINENO))
+       return VK_SUCCESS;
+ 
++   device->shader_dump.upload_capture_count = 0;
++   device->shader_dump.upload_capture_bytes = 0;
++   device->shader_dump.upload_capture_marker_written = false;
++   simple_mtx_init(&device->shader_dump.mutex, mtx_plain);
++
+    /* No filename -> stdout */
+    if (ANV_DEBUG(SHADER_DUMP)) {
+       device->shader_dump.archive =
+          debug_archiver_open(NULL, "anv-shaders", "");
+-      if (device->shader_dump.archive == NULL)
+-         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+-   }
+-
+-   simple_mtx_init(&device->shader_dump.mutex, mtx_plain);
++      /* Shader dumps are optional diagnostics. If their archive cannot be
++       * opened, keep the device usable and fall back to stderr assembly.
++       */
++   }
+ 
+    return VK_SUCCESS;
+ }
+@@ -101,6 +105,57 @@
+    if (device->shader_dump.archive != NULL)
+       debug_archiver_finish_file(device->shader_dump.archive);
+ 
++   simple_mtx_unlock(&device->shader_dump.mutex);
++}
++
++/* Capture the exact post-relocation byte sequence passed to the shader heap.
++ * This is diagnostic-only, bounded, and enabled only with ANV_DEBUG=shader-dump.
++ */
++static void
++anv_device_dump_shader_upload(struct anv_device *device,
++                              struct anv_shader *shader,
++                              const void *code)
++{
++   const uint32_t size = shader->prog_data->program_size;
++   const uint32_t max_shader_bytes = 4 * 1024 * 1024;
++   const uint32_t max_capture_count = 32;
++   const uint64_t max_total_bytes = 32 * 1024 * 1024;
++
++   if (!device->shader_dump.archive || size == 0 || size > max_shader_bytes)
++      return;
++
++   simple_mtx_lock(&device->shader_dump.mutex);
++   if (device->shader_dump.upload_capture_count >= max_capture_count ||
++       size > max_total_bytes - device->shader_dump.upload_capture_bytes) {
++      simple_mtx_unlock(&device->shader_dump.mutex);
++      return;
++   }
++
++   static const char capture_marker[] =
++      "RENKUOS_ANV_PATCH_0064_SHADER_UPLOAD";
++   if (!device->shader_dump.upload_capture_marker_written) {
++      const bool marker_written = debug_archiver_try_write_file(
++         device->shader_dump.archive, "ANV_SHADER_CAPTURE_0064.marker",
++         capture_marker, sizeof(capture_marker) - 1);
++      if (!marker_written) {
++         simple_mtx_unlock(&device->shader_dump.mutex);
++         return;
++      }
++      device->shader_dump.upload_capture_marker_written = true;
++   }
++
++   char filename[100];
++   snprintf(filename, sizeof(filename),
++            "0x%016"PRIx64"-%s-u%016"PRIx64"-n%u.bin",
++            shader->prog_data->source_hash,
++            _mesa_shader_stage_to_abbrev(shader->vk.stage),
++            device->shader_heap.va_range.addr + shader->kernel.offset, size);
++   const bool written = debug_archiver_try_write_file(
++      device->shader_dump.archive, filename, code, size);
++   if (written) {
++      device->shader_dump.upload_capture_count++;
++      device->shader_dump.upload_capture_bytes += size;
++   }
+    simple_mtx_unlock(&device->shader_dump.mutex);
+ }
+ 
+@@ -921,6 +976,7 @@
+                           shader->kernel,
+                           reloc.relocated_code,
+                           shader_data->prog_data.base.program_size);
++   anv_device_dump_shader_upload(device, shader, reloc.relocated_code);
+ 
+    anv_shader_reloc_end(&reloc);
+ 
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -2969,6 +2969,9 @@
+    struct {
+       simple_mtx_t    mutex;
+       debug_archiver *archive;
++      uint32_t        upload_capture_count;
++      uint64_t        upload_capture_bytes;
++      bool            upload_capture_marker_written;
+    } shader_dump;
+ 
+    struct vk_meta_device meta_device;
+--- a/src/intel/mda/debug_archiver.c
++++ b/src/intel/mda/debug_archiver.c
+@@ -132,6 +132,10 @@
+                                       filename);
+ 
+    da->f = fopen(da->archive_path, "wb+");
++   if (!da->f) {
++      ralloc_free(da);
++      return NULL;
++   }
+ 
+    da->tw = rzalloc(da, tar_writer);
+    tar_writer_init(da->tw, da->f);
+@@ -153,6 +157,11 @@
+    tar_writer_start_file(da->tw, "mesa.txt");
+    fprintf(da->f, "Mesa %s\n", info);
+    tar_writer_finish_file(da->tw);
++   if (da->tw->error) {
++      fclose(da->f);
++      ralloc_free(da);
++      return NULL;
++   }
+ 
+    return da;
+ }
+@@ -182,6 +191,19 @@
+    tar_writer_finish_file(da->tw);
+ }
+ 
++bool
++debug_archiver_try_write_file(debug_archiver *da,
++                               const char *filename,
++                               const void *data, unsigned size)
++{
++   if (!da || !da->f || !da->tw || da->tw->error ||
++       da->tw->header_pos != -1 || !data || size == 0)
++      return false;
++
++   tar_writer_file_from_bytes(da->tw, filename, data, size);
++   return !da->tw->error;
++}
++
+ FILE *
+ debug_archiver_start_file(debug_archiver *da, const char *filename)
+ {
+--- a/src/intel/mda/debug_archiver.h
++++ b/src/intel/mda/debug_archiver.h
+@@ -6,6 +6,7 @@
+ #ifndef MDA_DEBUG_ARCHIVE_H
+ #define MDA_DEBUG_ARCHIVE_H
+ 
++#include <stdbool.h>
+ #include <stdio.h>
+ 
+ #ifdef __cplusplus
+@@ -19,6 +20,9 @@
+ void debug_archiver_set_prefix(debug_archiver *da, const char *prefix);
+ 
+ void debug_archiver_write_file(debug_archiver *da, const char *filename, const char *data, unsigned size);
++/* Thread-safe only when callers serialize access to the same archive. */
++bool debug_archiver_try_write_file(debug_archiver *da, const char *filename,
++                                   const void *data, unsigned size);
+ 
+ FILE *debug_archiver_start_file(debug_archiver *da, const char *filename);
+ void debug_archiver_finish_file(debug_archiver *da);

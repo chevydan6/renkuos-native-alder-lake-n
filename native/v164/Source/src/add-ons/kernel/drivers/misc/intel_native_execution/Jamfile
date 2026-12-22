@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src add-ons kernel drivers misc intel_native_execution ;
+
+UsePrivateKernelHeaders ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ;
+
+KernelAddon <driver>intel_native_execution_bridge : execution_bridge.cpp ;

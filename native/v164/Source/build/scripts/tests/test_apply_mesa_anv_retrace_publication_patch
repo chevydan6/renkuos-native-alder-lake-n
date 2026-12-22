@@ -1,0 +1,33 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+
+[[ $# -eq 1 ]] || {
+	echo "Usage: $0 <Mesa 26.3.0 source tree patched through 0071>" >&2
+	exit 2
+}
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+source=$(realpath "$1")
+series="$root/3rdparty/mesa/patches/mesa-26.3.0"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/mesa-anv-retrace.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+[[ $(<"$source/VERSION") == 26.3.0 ]]
+cd "$tmp"
+wsi=src/vulkan/wsi
+mkdir -p "$wsi"
+[[ ! -e "$source/$wsi/renku_retrace_phase.h" ]]
+cp "$source/$wsi/presenter.cpp" "$wsi/"
+patch -s --batch --forward --fuzz=0 -p1 < "$series/0072-renkuos-retrace-publication.patch"
+grep -Fq 'RENKUOS_ANV_PATCH_0072_RETRACE_PUBLICATION' "$wsi"/{presenter.cpp,renku_retrace_phase.h}
+grep -Fq 'renku_retrace_phase::Enabled()' "$wsi/presenter.cpp"
+
+# Compile the exact opt-in and geometry functions against a host screen stub.
+header="$wsi/renku_retrace_phase.h"
+sed -n '/^struct renku_phase_slot {/,/^class renku_retrace_phase {/{
+	/^class renku_retrace_phase {/!p
+}' "$header" > geometry.inc
+sed -n '/static bool Enabled()/,/^	}/p' "$header" > enabled.inc
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -I. \
+	"$root/3rdparty/mesa/tests/test_retrace_publication.cpp" -o test-retrace
+./test-retrace
+echo 'Mesa 0072 isolated application, strict opt-in and geometry checks passed'

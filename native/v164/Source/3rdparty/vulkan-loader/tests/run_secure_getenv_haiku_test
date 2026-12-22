@@ -1,0 +1,23 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+    echo "Usage: $0 <patched-vulkan-loader-source> <vulkan-headers-include>" >&2
+    exit 2
+fi
+
+source_dir=$1
+vulkan_headers=$2
+script_dir=$(cd "$(dirname "$0")" && pwd)
+loader_dir="$source_dir/loader"
+temp_dir=$(mktemp -d)
+trap 'rm -rf "$temp_dir"' EXIT
+
+cc -std=c11 -D_GNU_SOURCE \
+    -I"$loader_dir" -I"$loader_dir/generated" -I"$vulkan_headers" \
+    -ffunction-sections -fdata-sections \
+    "$script_dir/test_secure_getenv_haiku.c" \
+    -Wl,--gc-sections -o "$temp_dir/test_secure_getenv_haiku"
+"$temp_dir/test_secure_getenv_haiku"

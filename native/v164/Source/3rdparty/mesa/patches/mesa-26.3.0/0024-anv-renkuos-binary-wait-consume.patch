@@ -1,0 +1,223 @@
+From: RenkuOS native Vulkan work
+Subject: anv: consume RenkuOS binary semaphore waits
+
+Reset consumed binary semaphore payloads in synchronous submission while
+preserving wait-and-signal aliases. Give emulated timeline points a distinct
+sync type so they remain signaled, and use the selected native sync type for
+ANV queue-private sync objects.
+
+--- a/src/intel/vulkan/anv_kmd_backend.h
++++ b/src/intel/vulkan/anv_kmd_backend.h
+@@ -50,0 +51,7 @@
++const struct vk_sync_type *anv_renkuos_timeline_point_sync_type(void);
++VkResult anv_renkuos_consume_binary_waits(
++   struct vk_device *device, uint32_t wait_count,
++   const struct vk_sync_wait *waits, uint32_t signal_count,
++   const struct vk_sync_signal *signals,
++   const struct vk_sync_signal *submit_signal,
++   struct vk_sync *queue_sync);
+--- a/src/intel/vulkan/anv_queue.c
++++ b/src/intel/vulkan/anv_queue.c
+@@ -81 +81 @@
+-                              &device->physical->sync_syncobj_type,
++                              device->physical->sync_types[0],
+@@ -92 +92 @@
+-                              &device->physical->sync_syncobj_type,
++                              device->physical->sync_types[0],
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -3162 +3162 @@
+-         vk_sync_timeline_get_type(anv_renkuos_host_sync_type());
++         vk_sync_timeline_get_type(anv_renkuos_timeline_point_sync_type());
+--- a/src/intel/vulkan/renkuos/anv_sync.c
++++ b/src/intel/vulkan/renkuos/anv_sync.c
+@@ -26 +26,2 @@
+-   assert(sync->type == anv_renkuos_host_sync_type());
++   assert(sync->type == anv_renkuos_host_sync_type() ||
++          sync->type == anv_renkuos_timeline_point_sync_type());
+@@ -154,15 +155,20 @@
+-static const struct vk_sync_type host_sync_type = {
+-   .size = sizeof(struct anv_renkuos_host_sync),
+-   .features = VK_SYNC_FEATURE_BINARY |
+-               VK_SYNC_FEATURE_GPU_WAIT |
+-               VK_SYNC_FEATURE_GPU_MULTI_WAIT |
+-               VK_SYNC_FEATURE_CPU_WAIT |
+-               VK_SYNC_FEATURE_CPU_RESET |
+-               VK_SYNC_FEATURE_CPU_SIGNAL,
+-   .init = anv_renkuos_host_sync_init,
+-   .finish = anv_renkuos_host_sync_finish,
+-   .signal = anv_renkuos_host_sync_signal,
+-   .reset = anv_renkuos_host_sync_reset,
+-   .move = anv_renkuos_host_sync_move,
+-   .wait = anv_renkuos_host_sync_wait,
+-};
++#define ANV_RENKUOS_HOST_SYNC_TYPE_INIT \
++   { \
++      .size = sizeof(struct anv_renkuos_host_sync), \
++      .features = VK_SYNC_FEATURE_BINARY | \
++                  VK_SYNC_FEATURE_GPU_WAIT | \
++                  VK_SYNC_FEATURE_GPU_MULTI_WAIT | \
++                  VK_SYNC_FEATURE_CPU_WAIT | \
++                  VK_SYNC_FEATURE_CPU_RESET | \
++                  VK_SYNC_FEATURE_CPU_SIGNAL, \
++      .init = anv_renkuos_host_sync_init, \
++      .finish = anv_renkuos_host_sync_finish, \
++      .signal = anv_renkuos_host_sync_signal, \
++      .reset = anv_renkuos_host_sync_reset, \
++      .move = anv_renkuos_host_sync_move, \
++      .wait = anv_renkuos_host_sync_wait, \
++   }
++
++static const struct vk_sync_type host_sync_type = ANV_RENKUOS_HOST_SYNC_TYPE_INIT;
++static const struct vk_sync_type timeline_point_sync_type =
++   ANV_RENKUOS_HOST_SYNC_TYPE_INIT;
+@@ -173,0 +180,6 @@
++}
++
++const struct vk_sync_type *
++anv_renkuos_timeline_point_sync_type(void)
++{
++   return &timeline_point_sync_type;
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -64 +64,3 @@
+-          !(waits[i].sync->type->features & VK_SYNC_FEATURE_CPU_WAIT))
++          !(waits[i].sync->type->features & VK_SYNC_FEATURE_CPU_WAIT) ||
++          (waits[i].sync->type == anv_renkuos_host_sync_type() &&
++           !(waits[i].sync->type->features & VK_SYNC_FEATURE_CPU_RESET)))
+@@ -77,0 +80,64 @@
++static bool
++renkuos_sync_is_signaled_by_submit(
++   struct vk_sync *sync, uint32_t signal_count,
++   const struct vk_sync_signal *signals,
++   const struct vk_sync_signal *submit_signal,
++   struct vk_sync *queue_sync)
++{
++   for (uint32_t i = 0; i < signal_count; i++) {
++      if (signals[i].sync == sync)
++         return true;
++   }
++
++   return (submit_signal != NULL && submit_signal->sync == sync) ||
++          queue_sync == sync;
++}
++
++VkResult
++anv_renkuos_consume_binary_waits(
++   struct vk_device *device, uint32_t wait_count,
++   const struct vk_sync_wait *waits, uint32_t signal_count,
++   const struct vk_sync_signal *signals,
++   const struct vk_sync_signal *submit_signal,
++   struct vk_sync *queue_sync)
++{
++   if (device == NULL || (wait_count != 0 && waits == NULL) ||
++       (signal_count != 0 && signals == NULL))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   for (uint32_t i = 0; i < wait_count; i++) {
++      struct vk_sync *sync = waits[i].sync;
++      if (sync == NULL || sync->type == NULL)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++
++      /* Timeline waits are point syncs and remain signaled after a wait. */
++      if (sync->type != anv_renkuos_host_sync_type())
++         continue;
++
++      if (!(sync->type->features & VK_SYNC_FEATURE_CPU_RESET))
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++
++      if (renkuos_sync_is_signaled_by_submit(sync, signal_count, signals,
++                                             submit_signal, queue_sync))
++         continue;
++
++      bool already_reset = false;
++      for (uint32_t j = 0; j < i; j++) {
++         if (waits[j].sync == sync &&
++             !renkuos_sync_is_signaled_by_submit(
++                sync, signal_count, signals, submit_signal, queue_sync)) {
++            already_reset = true;
++            break;
++         }
++      }
++      if (already_reset)
++         continue;
++
++      VkResult result = vk_sync_reset(device, sync);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   return VK_SUCCESS;
++}
++
+@@ -259,0 +326,7 @@
++   result = anv_renkuos_consume_binary_waits(
++      &queue->device->vk, wait_count, waits, signal_count, signals,
++      NULL, queue->sync);
++   if (result != VK_SUCCESS)
++      return vk_queue_set_lost(&queue->vk,
++                               "RenkuOS binary semaphore wait reset failed");
++
+@@ -296,0 +370,7 @@
++
++   result = anv_renkuos_consume_binary_waits(
++      &queue->device->vk, wait_count, waits, signal_count, signals,
++      &submit->signal, queue->sync);
++   if (result != VK_SUCCESS)
++      return vk_queue_set_lost(&queue->vk,
++                               "RenkuOS binary semaphore wait reset failed");
+--- a/src/intel/vulkan/tests/anv_renkuos_backend_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+@@ -106,0 +107,2 @@
++   ASSERT(anv_renkuos_timeline_point_sync_type() != NULL);
++   ASSERT(host_sync_type != anv_renkuos_timeline_point_sync_type());
+@@ -124 +126,4 @@
+-   ASSERT(vk_sync_reset(&sync_device, binary_sync) == VK_SUCCESS);
++   struct vk_sync_wait binary_wait = { .sync = binary_sync };
++   ASSERT(anv_renkuos_consume_binary_waits(
++             &sync_device, 1, &binary_wait, 0, NULL, NULL, NULL) ==
++          VK_SUCCESS);
+@@ -126 +131,9 @@
+-                       os_time_get_nano() + 1000000) == VK_TIMEOUT);
++                       os_time_get_nano()) == VK_TIMEOUT);
++   ASSERT(vk_sync_signal(&sync_device, binary_sync, 0) == VK_SUCCESS);
++   ASSERT(vk_sync_wait(&sync_device, binary_sync, 0, VK_SYNC_WAIT_COMPLETE,
++                       OS_TIMEOUT_INFINITE) == VK_SUCCESS);
++   ASSERT(anv_renkuos_consume_binary_waits(
++             &sync_device, 1, &binary_wait, 0, NULL, NULL, NULL) ==
++          VK_SUCCESS);
++   ASSERT(vk_sync_wait(&sync_device, binary_sync, 0, VK_SYNC_WAIT_COMPLETE,
++                       os_time_get_nano()) == VK_TIMEOUT);
+@@ -127,0 +141 @@
++   struct vk_sync_signal binary_signal = { .sync = binary_sync };
+@@ -130 +144,9 @@
+-   ASSERT(vk_sync_reset(&sync_device, binary_sync) == VK_SUCCESS);
++   ASSERT(anv_renkuos_consume_binary_waits(
++             &sync_device, 1, &binary_wait, 1, &binary_signal, NULL, NULL) ==
++          VK_SUCCESS);
++   ASSERT(vk_sync_signal(&sync_device, binary_sync, 0) == VK_SUCCESS);
++   ASSERT(vk_sync_wait(&sync_device, binary_sync, 0, VK_SYNC_WAIT_COMPLETE,
++                       OS_TIMEOUT_INFINITE) == VK_SUCCESS);
++   ASSERT(anv_renkuos_consume_binary_waits(
++             &sync_device, 1, &binary_wait, 0, NULL, NULL, NULL) ==
++          VK_SUCCESS);
+@@ -142,0 +165,16 @@
++   struct vk_sync *timeline_point_sync = NULL;
++   ASSERT(vk_sync_create(&sync_device,
++                         anv_renkuos_timeline_point_sync_type(), 0, 0,
++                         &timeline_point_sync) == VK_SUCCESS);
++   ASSERT(vk_sync_signal(&sync_device, timeline_point_sync, 0) == VK_SUCCESS);
++   struct vk_sync_wait timeline_point_wait = {
++      .sync = timeline_point_sync,
++   };
++   ASSERT(anv_renkuos_consume_binary_waits(
++             &sync_device, 1, &timeline_point_wait, 0, NULL, NULL, NULL) ==
++          VK_SUCCESS);
++   ASSERT(vk_sync_wait(&sync_device, timeline_point_sync, 0,
++                       VK_SYNC_WAIT_COMPLETE, OS_TIMEOUT_INFINITE) ==
++          VK_SUCCESS);
++   vk_sync_destroy(&sync_device, timeline_point_sync);
++
+@@ -144 +182 @@
+-      vk_sync_timeline_get_type(host_sync_type);
++      vk_sync_timeline_get_type(anv_renkuos_timeline_point_sync_type());

@@ -1,0 +1,91 @@
+--- a/src/intel/vulkan/genX_cmd_buffer.c
++++ b/src/intel/vulkan/genX_cmd_buffer.c
+@@ -25,6 +25,7 @@
+ #include <stdbool.h>
+ 
+ #include "anv_private.h"
++#include "renkuos/anv_renkuos_sba_address.h"
+ #include "anv_measure.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_render_pass.h"
+@@ -191,9 +192,11 @@
+       sba->BindlessSurfaceStateMOCS = mocs;
+       sba->BindlessSurfaceStateBaseAddressModifyEnable = true;
+ #else
++      const bool workaround_bo_fallback =
++         cmd_buffer->state.descriptor_heap.surfaces_address == 0;
+       const uint64_t surfaces_addr =
+          ROUND_DOWN_TO(
+-            cmd_buffer->state.descriptor_heap.surfaces_address == 0 ?
++            workaround_bo_fallback ?
+             anv_address_physical(device->workaround_address) :
+             cmd_buffer->state.descriptor_heap.surfaces_address,
+             4096);
+@@ -204,7 +207,10 @@
+               (surfaces_addr - anv_physical_device_get_dynamic_visible_pool_va(device->physical)->addr),
+               anv_physical_device_bindless_heap_size(device->physical, true));
+       sba->BindlessSurfaceStateBaseAddress = (struct anv_address) {
+-         .offset = surfaces_addr,
++         .offset = anv_renkuos_sba_surface_base(surfaces_addr,
++            GFX_VERx10 == 120 &&
++               device->info->kmd_type == INTEL_KMD_TYPE_RENKUOS,
++            workaround_bo_fallback),
+       };
+       sba->BindlessSurfaceStateSize = surfaces_size / ANV_SURFACE_STATE_SIZE - 1;
+       sba->BindlessSurfaceStateMOCS = mocs;
+@@ -227,9 +233,11 @@
+        * push constants descriptor set offsets in
+        * compute_descriptor_set_surface_offset().
+        */
++      const bool workaround_bo_fallback =
++         cmd_buffer->state.descriptor_buffers.surfaces_buffer == -1;
+       const uint64_t surfaces_addr =
+          ROUND_DOWN_TO(
+-            cmd_buffer->state.descriptor_buffers.surfaces_buffer == -1 ?
++            workaround_bo_fallback ?
+             anv_address_physical(device->workaround_address) :
+             cmd_buffer->state.descriptor_buffers.address[
+                cmd_buffer->state.descriptor_buffers.surfaces_buffer],
+@@ -241,7 +249,10 @@
+               (surfaces_addr - anv_physical_device_get_dynamic_visible_pool_va(device->physical)->addr),
+               anv_physical_device_bindless_heap_size(device->physical, true));
+       sba->BindlessSurfaceStateBaseAddress = (struct anv_address) {
+-         .offset = surfaces_addr,
++         .offset = anv_renkuos_sba_surface_base(surfaces_addr,
++            GFX_VERx10 == 120 &&
++               device->info->kmd_type == INTEL_KMD_TYPE_RENKUOS,
++            workaround_bo_fallback),
+       };
+       sba->BindlessSurfaceStateSize = surfaces_size / ANV_SURFACE_STATE_SIZE - 1;
+       sba->BindlessSurfaceStateMOCS = mocs;
+diff --git a/src/intel/vulkan/renkuos/anv_renkuos_sba_address.h b/src/intel/vulkan/renkuos/anv_renkuos_sba_address.h
+new file mode 100644
+--- /dev/null
++++ b/src/intel/vulkan/renkuos/anv_renkuos_sba_address.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef ANV_RENKUOS_SBA_ADDRESS_H
++#define ANV_RENKUOS_SBA_ADDRESS_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* genX_cmd_buffer.c includes anv_private.h first, which provides
++ * intel_48b_address() from common/intel_gem.h. */
++
++/* RenkuOS's SBA preflight wire policy requires modified bases to be
++ * zero-extended 48-bit addresses. ANV keeps addresses canonical internally.
++ * Normalize only the internal RenkuOS workaround-BO fallback when placing
++ * it in the packet; caller-provided descriptor addresses retain their
++ * original encoding. */
++static inline uint64_t
++anv_renkuos_sba_surface_base(uint64_t address, bool renkuos_kmd,
++                             bool workaround_bo_fallback)
++{
++   if (renkuos_kmd && workaround_bo_fallback)
++      return intel_48b_address(address);
++
++   return address;
++}
++
++#endif /* ANV_RENKUOS_SBA_ADDRESS_H */

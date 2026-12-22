@@ -1,0 +1,81 @@
+From: RenkuOS native Vulkan work
+Subject: anv: omit Linux KMD implementations from the native build
+
+Keep the shared ANV implementation, but do not compile the i915 execbuffer or
+Xe DRM submission backends into the Haiku/RenkuOS ICD. The native backend is
+selected explicitly; Linux KMD types fail closed on this platform.
+
+diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -178,23 +178,7 @@
+ libanv_files = files(
+-  'i915/anv_batch_chain.c',
+-  'i915/anv_batch_chain.h',
+-  'i915/anv_device.c',
+-  'i915/anv_device.h',
+-  'i915/anv_gem.c',
+-  'i915/anv_gem.h',
+-  'i915/anv_kmd_backend.c',
+-  'i915/anv_queue.c',
+-  'i915/anv_queue.h',
+   'layers/anv_android_layer.c',
+   'layers/anv_doom64.c',
+   'layers/anv_furmark.c',
+   'layers/anv_hitman3.c',
+   'layers/anv_rmv_layer.c',
+-  'xe/anv_batch_chain.c',
+-  'xe/anv_batch_chain.h',
+-  'xe/anv_kmd_backend.c',
+-  'xe/anv_device.c',
+-  'xe/anv_device.h',
+-  'xe/anv_queue.c',
+-  'xe/anv_queue.h',
+   'anv_allocator.c',
+@@ -264,1 +248,25 @@
++# Linux KMD implementations depend on DRM execbuffer and Xe submission APIs.
++# Keep their source closure out of the native RenkuOS ICD. The shared Vulkan
++# implementation and generation-specific ANV code remain unchanged.
++if host_machine.system() != 'haiku'
++  libanv_files += files(
++    'i915/anv_batch_chain.c',
++    'i915/anv_batch_chain.h',
++    'i915/anv_device.c',
++    'i915/anv_device.h',
++    'i915/anv_gem.c',
++    'i915/anv_gem.h',
++    'i915/anv_kmd_backend.c',
++    'i915/anv_queue.c',
++    'i915/anv_queue.h',
++    'xe/anv_batch_chain.c',
++    'xe/anv_batch_chain.h',
++    'xe/anv_kmd_backend.c',
++    'xe/anv_device.c',
++    'xe/anv_device.h',
++    'xe/anv_queue.c',
++    'xe/anv_queue.h',
++  )
++endif
++
+ if host_machine.system() == 'haiku'
+diff --git a/src/intel/vulkan/anv_kmd_backend.c b/src/intel/vulkan/anv_kmd_backend.c
+--- a/src/intel/vulkan/anv_kmd_backend.c
++++ b/src/intel/vulkan/anv_kmd_backend.c
+@@ -33,4 +33,6 @@
++#ifndef ANV_USE_RENKUOS_DISCOVERY
+    case INTEL_KMD_TYPE_I915:
+       return anv_i915_kmd_backend_get();
+    case INTEL_KMD_TYPE_XE:
+       return anv_xe_kmd_backend_get();
++#endif
+diff --git a/src/intel/vulkan/tests/anv_renkuos_backend_test.c b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+--- a/src/intel/vulkan/tests/anv_renkuos_backend_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+@@ -18,2 +18,6 @@
+    ASSERT(backend != NULL);
++   ASSERT(anv_kmd_backend_get(INTEL_KMD_TYPE_I915) == NULL);
++   ASSERT(anv_kmd_backend_get(INTEL_KMD_TYPE_XE) == NULL);
++   ASSERT(anv_kmd_backend_get(INTEL_KMD_TYPE_RENKUOS) == backend);
++
+    ASSERT(backend->gem_create != NULL);
+    ASSERT(backend->gem_close != NULL);

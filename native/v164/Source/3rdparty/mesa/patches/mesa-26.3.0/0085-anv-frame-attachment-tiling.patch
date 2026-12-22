@@ -1,0 +1,35 @@
+diff --git a/src/intel/vulkan/anv_image.c b/src/intel/vulkan/anv_image.c
+--- a/src/intel/vulkan/anv_image.c
++++ b/src/intel/vulkan/anv_image.c
+@@ -413,2 +413,31 @@
+ 
++#ifdef ANV_USE_RENKUOS_DISCOVERY
++   /* Private Gfx12 frame snapshots use complete 64 KiB Ys tiles. ISL's
++    * size heuristic can otherwise pick different 4 KiB layouts for the
++    * two planes of one depth/stencil attachment. Keep explicit layout
++    * constraints, external sharing and non-frame images independent.
++    */
++   const uint64_t usage = image->vk.usage | image->vk.stencil_usage;
++   const bool frame_color =
++      (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
++      base_info->format == VK_FORMAT_R8G8B8A8_UNORM;
++   const bool frame_depth =
++      (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
++      (base_info->format == VK_FORMAT_D32_SFLOAT ||
++       base_info->format == VK_FORMAT_D32_SFLOAT_S8_UINT);
++   if (devinfo->kmd_type == INTEL_KMD_TYPE_RENKUOS &&
++       devinfo->verx10 == 120 && (frame_color || frame_depth) &&
++       base_info->tiling == VK_IMAGE_TILING_OPTIMAL &&
++       base_info->imageType == VK_IMAGE_TYPE_2D &&
++       base_info->samples == VK_SAMPLE_COUNT_1_BIT &&
++       base_info->mipLevels == 1 && base_info->arrayLayers == 1 &&
++       !(base_info->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++                             VK_IMAGE_CREATE_DISJOINT_BIT)) &&
++       !image->vk.external_handle_types && !image->vk.wsi_legacy_scanout &&
++       (flags & ISL_TILING_ICL_Ys_BIT)) {
++      if (INTEL_DEBUG(DEBUG_ISL))
++         fprintf(stderr, "RENKUOS_ANV_PATCH_0085_FRAME_ATTACHMENT_TILING\n");
++      flags = ISL_TILING_ICL_Ys_BIT;
++   }
++#endif
+    assert(flags);

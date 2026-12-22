@@ -1,0 +1,43 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+	echo "Usage: $0 <readelf> <libvulkan.so>" >&2
+	exit 2
+fi
+
+readelf=$1
+library=$2
+
+if ! command -v "$readelf" >/dev/null 2>&1; then
+	echo "readelf is not executable or in PATH: $readelf" >&2
+	exit 1
+fi
+if [ ! -f "$library" ]; then
+	echo "Vulkan loader DSO does not exist: $library" >&2
+	exit 1
+fi
+
+program_headers=$("$readelf" -lW "$library")
+if ! awk '
+	$1 == "GNU_STACK" {
+		found = 1
+		if ($7 ~ /E/) {
+			printf "Vulkan loader GNU_STACK is executable: %s\n", $0 > "/dev/stderr"
+			executable = 1
+		}
+	}
+	END {
+		if (!found) {
+			print "Vulkan loader DSO has no GNU_STACK program header" > "/dev/stderr"
+			exit 1
+		}
+		if (executable)
+			exit 1
+	}' <<< "$program_headers"; then
+	exit 1
+fi
+
+printf 'Vulkan loader GNU_STACK is non-executable: %s\n' "$library"

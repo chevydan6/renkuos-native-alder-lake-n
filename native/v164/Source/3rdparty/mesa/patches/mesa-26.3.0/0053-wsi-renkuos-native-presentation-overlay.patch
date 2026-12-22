@@ -1,0 +1,1475 @@
+--- a/src/vulkan/wsi/meson.build
++++ b/src/vulkan/wsi/meson.build
+@@ -38,6 +38,13 @@
+   files_vulkan_wsi += files('wsi_common_metal.c', 'wsi_common_metal_layer.m')
+ endif
+ 
++renkuos_wsi_args = []
++if host_machine.system() == 'haiku'
++  files_vulkan_wsi += files('wsi_common_renkuos.c', 'presenter.cpp', 'present_readback.c')
++  renkuos_wsi_args += ['-DRENKUOS_WSI_PLATFORM_INDEX=(VK_ICD_WSI_PLATFORM_FUCHSIA+1)']
++  platform_deps += cpp.find_library('be')
++endif
++
+ if system_has_kms_drm and not with_platform_android
+   files_vulkan_wsi += files('wsi_common_display.c')
+ endif
+@@ -64,6 +71,7 @@
+     idep_blake3
+   ],
+   link_with: links_vulkan_wsi,
++  c_args : renkuos_wsi_args,
+   gnu_symbol_visibility : 'hidden',
+   build_by_default : false,
+ )
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -275,6 +275,11 @@
+       goto fail;
+ #endif
+ 
++#ifdef __HAIKU__
++   result = wsi_renkuos_init_wsi(wsi);
++   if (result != VK_SUCCESS)
++      goto fail;
++#endif
+    present_mode = os_get_option("MESA_VK_WSI_PRESENT_MODE");
+    if (present_mode) {
+       if (!strcmp(present_mode, "fifo")) {
+@@ -342,6 +347,9 @@
+ {
+ #ifndef VK_USE_PLATFORM_WIN32_KHR
+    wsi_headless_finish_wsi(wsi, alloc);
++#ifdef __HAIKU__
++   wsi_renkuos_finish_wsi(wsi);
++#endif
+ #endif
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+    wsi_display_finish_wsi(wsi, alloc);
+@@ -384,6 +392,12 @@
+    }
+ #endif
+ 
++#ifdef __HAIKU__
++   if (wsi_renkuos_is_surface(surface)) {
++      wsi_renkuos_surface_destroy(surface);
++      return;
++   }
++#endif
+    vk_free2(&instance->alloc, pAllocator, surface);
+ }
+ 
+@@ -2291,6 +2305,14 @@
+ 
+    image->acquired = true;
+ 
++#ifdef __HAIKU__
++   if (wsi_renkuos_is_swapchain(swapchain)) {
++      // The backend publishes both native acquire payloads with its reservation.
++      if (wsi->set_memory_ownership)
++         wsi->set_memory_ownership(swapchain->device, image->memory, true);
++      return result;
++   }
++#endif
+    if (pAcquireInfo->semaphore != VK_NULL_HANDLE) {
+       VkResult signal_result =
+          wsi_signal_semaphore_for_image(device, swapchain, image,
+@@ -2478,6 +2500,20 @@
+             continue;
+       }
+    }
++
++#ifdef __HAIKU__
++   STACK_ARRAY(bool, renku_started, pPresentInfo->swapchainCount);
++   for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
++      renku_started[i] = false;
++      VK_FROM_HANDLE(wsi_swapchain, chain, pPresentInfo->pSwapchains[i]);
++      if (results[i] != VK_SUCCESS || !wsi_renkuos_is_swapchain(chain))
++         continue;
++      const uint32_t index = pPresentInfo->pImageIndices[i];
++      results[i] = wsi_renkuos_present_begin(chain, index, vk_queue_to_handle(queue),
++                                            chain->fences[index]);
++      renku_started[i] = results[i] == VK_SUCCESS;
++   }
++#endif
+ 
+    /* Gather up all the semaphores we need to wait on */
+    STACK_ARRAY(VkSemaphoreSubmitInfo, semaphore_wait_infos,
+@@ -2895,6 +2931,10 @@
+       if (regions && regions->pRegions)
+          region = &regions->pRegions[i];
+ 
++#ifdef __HAIKU__
++      if (renku_started[i])
++         wsi_renkuos_present_submitted(swapchain, image_index);
++#endif
+       results[i] = swapchain->queue_present(swapchain, image_index,
+                                             image_signal_infos[i].present_id,
+                                             region);
+@@ -2916,6 +2956,16 @@
+          final_result = results[i];
+    }
+ 
++#ifdef __HAIKU__
++   for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
++      if (renku_started[i]) {
++         VK_FROM_HANDLE(wsi_swapchain, chain, pPresentInfo->pSwapchains[i]);
++         // Failed submission paths have not established retirement.
++         wsi_renkuos_present_end(chain, pPresentInfo->pImageIndices[i], results[i], true);
++      }
++   }
++   STACK_ARRAY_FINISH(renku_started);
++#endif
+    STACK_ARRAY_FINISH(image_signal_infos);
+    STACK_ARRAY_FINISH(semaphore_wait_infos);
+    STACK_ARRAY_FINISH(results);
+@@ -3132,9 +3182,18 @@
+                        !info->explicit_sync && !chain->dma_buf_semaphore,
+       .dma_buf_sync_file = chain->dma_buf_semaphore,
+    };
++   const void *platform_memory_info = &memory_wsi_info;
++#ifdef __HAIKU__
++   // The native presenter reads the buffer on the CPU after completion.
++   // It does not import the BO or allocate a scanout surface.
++   if (wsi_renkuos_is_swapchain(chain)) {
++      assert(info->image_type == WSI_IMAGE_TYPE_CPU && handle_types == 0);
++      platform_memory_info = NULL;
++   }
++#endif
+    VkMemoryDedicatedAllocateInfo buf_mem_dedicated_info = {
+       .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+-      .pNext = &memory_wsi_info,
++      .pNext = platform_memory_info,
+       .image = VK_NULL_HANDLE,
+       .buffer = image->blit.buffer,
+    };
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -52,7 +52,11 @@
+ 
+ struct driOptionCache;
+ 
++#if defined(__HAIKU__)
++#define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_FUCHSIA + 2)
++#else
+ #define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_METAL + 1)
++#endif
+ 
+ struct wsi_device {
+    /* Allocator for the instance */
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -575,6 +575,24 @@
+ wsi_display_setup_syncobj_fd(struct wsi_device *wsi_device,
+                              int fd);
+ 
++#ifdef __HAIKU__
++VKAPI_ATTR VkResult VKAPI_CALL
++vkRenkuCreateWindowSurface(VkInstance instance, void *view,
++                           const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);
++bool wsi_renkuos_anv_present_supported(const struct wsi_device *wsi, uint32_t queue_family_index);
++VkResult wsi_renkuos_anv_signal_acquire(VkDevice device, VkSemaphore semaphore, VkFence fence);
++VkResult wsi_renkuos_init_wsi(struct wsi_device *wsi);
++void wsi_renkuos_finish_wsi(struct wsi_device *wsi);
++bool wsi_renkuos_is_surface(const VkIcdSurfaceBase *surface);
++void wsi_renkuos_surface_destroy(VkIcdSurfaceBase *surface);
++bool wsi_renkuos_is_swapchain(const struct wsi_swapchain *chain);
++VkResult wsi_renkuos_present_begin(struct wsi_swapchain *chain, uint32_t index,
++                                  VkQueue queue, VkFence fence);
++void wsi_renkuos_present_submitted(struct wsi_swapchain *chain, uint32_t index);
++void wsi_renkuos_present_end(struct wsi_swapchain *chain, uint32_t index,
++                            VkResult result, bool submission_may_access_image);
++#endif
++
+ VkResult wsi_headless_init_wsi(struct wsi_device *wsi_device,
+                                const VkAllocationCallbacks *alloc,
+                                VkPhysicalDevice physical_device);
+--- /dev/null
++++ b/src/vulkan/wsi/present_readback.c
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: MIT
++#include "present_readback.h"
++
++VkResult
++renku_wait_and_present(VkDevice device, PFN_vkWaitForFences wait,
++	PFN_vkInvalidateMappedMemoryRanges invalidate, struct renku_presenter* presenter,
++	const struct renku_present_readback* image, uint64_t timeout_ns)
++{
++	if (!device || !wait || !presenter || !image || !image->completion
++		|| !image->memory || !image->mapping || !image->stride
++		|| image->pixel_offset >= image->allocation_size
++		|| (!image->coherent && !invalidate))
++		return VK_ERROR_INITIALIZATION_FAILED;
++
++	VkResult result = wait(device, 1, &image->completion, VK_TRUE, timeout_ns);
++	if (result != VK_SUCCESS)
++		return result;
++
++	if (!image->coherent) {
++		const VkMappedMemoryRange range = {
++			.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
++			.memory = image->memory,
++			.size = VK_WHOLE_SIZE,
++		};
++		result = invalidate(device, 1, &range);
++		if (result != VK_SUCCESS)
++			return result;
++	}
++
++	switch (renku_present_rgba(presenter, image->mapping + image->pixel_offset,
++		image->allocation_size - image->pixel_offset, image->stride)) {
++		case RENKU_PRESENT_OK: return VK_SUCCESS;
++		case RENKU_PRESENT_SURFACE_LOST: return VK_ERROR_SURFACE_LOST_KHR;
++		case RENKU_PRESENT_OUT_OF_DATE: return VK_ERROR_OUT_OF_DATE_KHR;
++		case RENKU_PRESENT_INVALID_IMAGE: return VK_ERROR_INITIALIZATION_FAILED;
++		case RENKU_PRESENT_NO_MEMORY: return VK_ERROR_OUT_OF_HOST_MEMORY;
++		case RENKU_PRESENT_BUSY: return VK_NOT_READY;
++	}
++	return VK_ERROR_UNKNOWN;
++}
+--- /dev/null
++++ b/src/vulkan/wsi/present_readback.h
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include "presenter.h"
++#include <vulkan/vulkan_core.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// For a dedicated readback allocation mapped from zero through its end.
++// The submission signaling completion must include the host-read barrier.
++// Keep allocation, mapping and fence alive until completion is established.
++struct renku_present_readback {
++	VkDeviceMemory memory;
++	const uint8_t* mapping;
++	size_t allocation_size;
++	size_t pixel_offset;
++	size_t stride;
++	VkBool32 coherent;
++	VkFence completion;
++};
++
++// Internal result. VK_TIMEOUT and VK_NOT_READY are backpressure signals;
++// a future swapchain backend must translate them before returning to Vulkan.
++VkResult renku_wait_and_present(VkDevice device, PFN_vkWaitForFences wait,
++	PFN_vkInvalidateMappedMemoryRanges invalidate, struct renku_presenter* presenter,
++	const struct renku_present_readback* image, uint64_t timeout_ns);
++
++#ifdef __cplusplus
++}
++#endif
+--- /dev/null
++++ b/src/vulkan/wsi/presenter.cpp
+@@ -0,0 +1,203 @@
++// SPDX-License-Identifier: MIT
++#include "presenter.h"
++#include "rgba_copy.h"
++
++#include <Bitmap.h>
++#include <Screen.h>
++#include <OS.h>
++#include <atomic>
++#include <Looper.h>
++#include <Messenger.h>
++#include <View.h>
++#include <Window.h>
++#include <new>
++
++struct renku_presenter {
++	renku_presenter(BView* view, BRect bounds)
++		: target(view), bounds(bounds) {}
++	BMessenger target;
++	BRect bounds;
++};
++
++renku_present_result
++renku_presenter_create(void* nativeView, uint32_t width, uint32_t height,
++	renku_presenter** result)
++{
++	if (result == nullptr)
++		return RENKU_PRESENT_INVALID_IMAGE;
++	*result = nullptr;
++	if (!width || !height || width > 16384 || height > 16384)
++		return RENKU_PRESENT_INVALID_IMAGE;
++	BView* view = static_cast<BView*>(nativeView);
++	if (!view || !view->Window() || !view->Window()->IsLocked())
++		return RENKU_PRESENT_SURFACE_LOST;
++	BRect bounds(0, 0, width - 1, height - 1);
++	if (view->Bounds() != bounds)
++		return RENKU_PRESENT_OUT_OF_DATE;
++	renku_presenter* presenter = new(std::nothrow) renku_presenter(view, bounds);
++	if (!presenter)
++		return RENKU_PRESENT_NO_MEMORY;
++	if (!presenter->target.IsValid()) {
++		delete presenter;
++		return RENKU_PRESENT_SURFACE_LOST;
++	}
++	*result = presenter;
++	return RENKU_PRESENT_OK;
++}
++
++renku_present_result
++renku_present_rgba(renku_presenter* p, const uint8_t* pixels,
++	size_t available, size_t stride)
++{
++	if (!p || !pixels)
++		return RENKU_PRESENT_INVALID_IMAGE;
++	const BRect bounds = p->bounds;
++	const size_t width = bounds.IntegerWidth() + 1;
++	const size_t height = bounds.IntegerHeight() + 1;
++	if (!present_rows_fit(width, height, stride, available))
++		return RENKU_PRESENT_INVALID_IMAGE;
++
++	// Resolve the screen under the looper lock. Never wait for retrace with
++	// the looper locked. The second lock revalidates the view after the wait.
++	status_t lock = p->target.LockTargetWithTimeout(100000);
++	if (lock != B_OK)
++		return lock == B_TIMED_OUT || lock == B_WOULD_BLOCK
++			? RENKU_PRESENT_BUSY : RENKU_PRESENT_SURFACE_LOST;
++	BLooper* initialLooper = nullptr;
++	BView* initialView = dynamic_cast<BView*>(p->target.Target(&initialLooper));
++	if (!initialView || initialView->Looper() != initialLooper || !initialView->Window()) {
++		if (initialLooper)
++			initialLooper->Unlock();
++		return RENKU_PRESENT_SURFACE_LOST;
++	}
++	BScreen screen(initialView->Window());
++	initialLooper->Unlock();
++	if (screen.WaitForRetrace(100000) != B_OK)
++		return RENKU_PRESENT_BUSY;
++
++	// app_server holds its own reference to the published view bitmap.
++	// Construct a new bitmap so a redraw of a prior frame can't race a copy.
++	BBitmap bitmap(bounds, B_RGB32);
++	if (bitmap.InitCheck() != B_OK)
++		return RENKU_PRESENT_NO_MEMORY;
++	lock = p->target.LockTargetWithTimeout(100000);
++	if (lock != B_OK)
++		return lock == B_TIMED_OUT || lock == B_WOULD_BLOCK
++			? RENKU_PRESENT_BUSY : RENKU_PRESENT_SURFACE_LOST;
++	BLooper* looper = nullptr;
++	BView* view = dynamic_cast<BView*>(p->target.Target(&looper));
++	renku_present_result status = RENKU_PRESENT_SURFACE_LOST;
++	if (view && view->Looper() == looper && view->Window()) {
++		status = RENKU_PRESENT_OUT_OF_DATE;
++		if (view->Bounds() == bounds) {
++			for (size_t y = 0; y < height; ++y) {
++				const uint8_t* src = pixels + y * stride;
++				uint8_t* dst = static_cast<uint8_t*>(bitmap.Bits())
++					+ y * bitmap.BytesPerRow();
++				copy_rgba_to_bgrx(dst, src, width);
++			}
++			view->SetViewBitmap(&bitmap, bounds, bounds, B_FOLLOW_LEFT_TOP, 0);
++			view->DrawBitmap(&bitmap, bounds, bounds);
++			status = RENKU_PRESENT_OK;
++		}
++	}
++	if (looper)
++		looper->Unlock();
++	return status;
++}
++
++void
++renku_presenter_destroy(renku_presenter* p)
++{
++	delete p;
++}
++
++struct renku_surface_watch {
++	renku_surface_watch(BView* view, BRect bounds,
++		void (*notify)(void*, renku_present_result), void* data)
++		: target(view), bounds(bounds), notify(notify), data(data) {}
++	BMessenger target;
++	BRect bounds;
++	void (*notify)(void*, renku_present_result);
++	void* data;
++	std::atomic<bool> stop{false};
++	thread_id thread;
++};
++
++static int32
++watch_view(void* pointer)
++{
++	auto* watch = static_cast<renku_surface_watch*>(pointer);
++	while (!watch->stop.load()) {
++		status_t lock = watch->target.LockTargetWithTimeout(20000);
++		renku_present_result result = RENKU_PRESENT_SURFACE_LOST;
++		if (lock == B_OK) {
++			BLooper* looper = nullptr;
++			BView* view = dynamic_cast<BView*>(watch->target.Target(&looper));
++			if (view && view->Looper() == looper && view->Window())
++				result = view->Bounds() == watch->bounds
++					? RENKU_PRESENT_OK : RENKU_PRESENT_OUT_OF_DATE;
++			if (looper)
++				looper->Unlock();
++		} else if (lock == B_TIMED_OUT || lock == B_WOULD_BLOCK || lock == B_INTERRUPTED) {
++			result = RENKU_PRESENT_BUSY;
++		}
++		if (result != RENKU_PRESENT_OK && result != RENKU_PRESENT_BUSY) {
++			watch->notify(watch->data, result);
++			break;
++		}
++		snooze(20000);
++	}
++	return 0;
++}
++
++extern "C" renku_present_result
++renku_surface_watch_start(void* nativeView, uint32_t width, uint32_t height,
++	void (*notify)(void*, renku_present_result), void* data,
++	renku_surface_watch** out, bool* fifoPaced)
++{
++	if (!out || !fifoPaced || !notify || !width || !height)
++		return RENKU_PRESENT_INVALID_IMAGE;
++	*out = nullptr;
++	*fifoPaced = false;
++	auto* view = static_cast<BView*>(nativeView);
++	if (!view || !view->Window() || !view->Window()->IsLocked())
++		return RENKU_PRESENT_SURFACE_LOST;
++	const BRect bounds(0, 0, width - 1, height - 1);
++	if (view->Bounds() != bounds)
++		return RENKU_PRESENT_OUT_OF_DATE;
++	auto* watch = new(std::nothrow) renku_surface_watch(view, bounds, notify, data);
++	if (!watch)
++		return RENKU_PRESENT_NO_MEMORY;
++	if (!watch->target.IsValid()) {
++		delete watch;
++		return RENKU_PRESENT_SURFACE_LOST;
++	}
++	watch->thread = spawn_thread(watch_view, "renku WSI surface", B_NORMAL_PRIORITY, watch);
++	if (watch->thread < 0) {
++		delete watch;
++		return RENKU_PRESENT_NO_MEMORY;
++	}
++	if (resume_thread(watch->thread) != B_OK) {
++		kill_thread(watch->thread);
++		delete watch;
++		return RENKU_PRESENT_NO_MEMORY;
++	}
++	*out = watch;
++	// Surface creation is called with the looper held. Probe one finite
++	// retrace before exposing the experimental paced copy path.
++	BScreen screen(view->Window());
++	*fifoPaced = screen.WaitForRetrace(100000) == B_OK;
++	return RENKU_PRESENT_OK;
++}
++
++extern "C" void
++renku_surface_watch_stop(renku_surface_watch* watch)
++{
++	if (watch) {
++		watch->stop.store(true);
++		status_t result;
++		while (wait_for_thread(watch->thread, &result) == B_INTERRUPTED) {}
++		delete watch;
++	}
++}
+--- /dev/null
++++ b/src/vulkan/wsi/presenter.h
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct renku_presenter;
++enum renku_present_result {
++	RENKU_PRESENT_OK,
++	RENKU_PRESENT_SURFACE_LOST,
++	RENKU_PRESENT_OUT_OF_DATE,
++	RENKU_PRESENT_INVALID_IMAGE,
++	RENKU_PRESENT_NO_MEMORY,
++	RENKU_PRESENT_BUSY
++};
++
++// Supply a dedicated, attached BView under its window lock. Serialize calls
++// on each presenter. The application owns the view and its looper.
++enum renku_present_result renku_presenter_create(void* native_view,
++	uint32_t width, uint32_t height, struct renku_presenter** result);
++
++// The caller owns GPU completion and mapped-memory visibility. The supplied
++// bytes can be reused when this call returns. This interface copies RGBA8.
++enum renku_present_result renku_present_rgba(struct renku_presenter* presenter,
++	const uint8_t* pixels, size_t available, size_t stride);
++
++void renku_presenter_destroy(struct renku_presenter* presenter);
++
++#ifdef __cplusplus
++}
++#endif
+--- /dev/null
++++ b/src/vulkan/wsi/rgba_copy.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++
++static inline bool
++present_rows_fit(size_t width, size_t height, size_t stride, size_t available)
++{
++	if (!width || width > SIZE_MAX / 4 || !height)
++		return false;
++	const size_t rowBytes = width * 4;
++	return stride >= rowBytes && available >= rowBytes
++		&& height - 1 <= (available - rowBytes) / stride;
++}
++
++static inline void
++copy_rgba_to_bgrx(uint8_t* dst, const uint8_t* src, size_t width)
++{
++	for (size_t x = 0; x < width; ++x, src += 4, dst += 4) {
++		dst[0] = src[2];
++		dst[1] = src[1];
++		dst[2] = src[0];
++		dst[3] = 255;
++	}
++}
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_common_renkuos.c
+@@ -0,0 +1,936 @@
++/* SPDX-License-Identifier: MIT
++ * Copyright 2021 Red Hat, Inc.
++ * WSI dispatch and swapchain initialization follow wsi_common_headless.c.
++ */
++
++/*
++ * Private RenkuOS WSI integration dependencies
++ *
++ * Mesa must build this file with the presenter and readback bridge. Reserve
++ * RENKUOS_WSI_PLATFORM_INDEX in the ICD platform namespace and wsi[] table,
++ * and call wsi_renkuos_init_wsi and wsi_renkuos_finish_wsi from ANV. Until a
++ * platform index is configured, surface creation returns EXTENSION_NOT_PRESENT.
++ *
++ * The application's dlsym lookup is for the loader's renkuCreateWindowSurface.
++ * The ICD's instance-proc lookup must return vkRenkuCreateWindowSurface for
++ * the private vkRenkuCreateWindowSurface name. The loader owns its wrapper and
++ * passes the ICD handle to Mesa. Common DestroySurfaceKHR must recognize this
++ * platform and call wsi_renkuos_surface_destroy.
++ *
++ * Common acquire must skip its normal fence/semaphore signaling for this
++ * backend. The acquire callback signals through native ANV. Common acquire
++ * still updates its acquired state and performs its memory-ownership handling.
++ *
++ * Use the common CPU buffer-blit path on native ANV. It must use an
++ * unshared readback allocation sized to the buffer's memory requirements,
++ * mapped in full from offset zero. Record the RGBA8 copy at buffer offset
++ * zero and the transfer-write to host-read barrier in the same submission.
++ * Keep the hardware device on its native path and preserve the private GPU
++ * gate. Do not enable implicit dma-buf sync or alternate present modes here.
++ *
++ * In common QueuePresentKHR, call present_begin after obtaining the per-image
++ * fence and before attempting a submission that accesses the image. Consume
++ * the application's wait semaphores through common QueuePresentKHR. Call
++ * present_submitted only once submission of the fenced host-read barrier is
++ * established, before invoking queue_present. Call present_end exactly once
++ * for every successful present_begin, including error exits and after common
++ * memory-ownership release. If a failed submission might have accessed the
++ * image, pass true for submission_may_access_image.
++ *
++ * The native gate must restrict this candidate to a single graphics present
++ * queue. This file uses the caller's external synchronization of that queue
++ * and synchronous platform presentation to preserve FIFO order. Optional WSI
++ * timing, present-wait, display and maintenance features must remain disabled
++ * for the candidate. Destruction still requires Vulkan host synchronization
++ * around the outer entry points.
++ */
++
++#include <errno.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <time.h>
++
++#include "present_readback.h" /* Supplied renku_wait_and_present declaration. */
++#include "util/macros.h"
++#include "util/timespec.h"
++#include "vk_device.h"
++#include "vk_instance.h"
++#include "vk_util.h"
++#include "wsi_common_private.h"
++
++#ifndef RENKUOS_WSI_PLATFORM_INDEX
++#define RENKUOS_WSI_PLATFORM_INDEX UINT32_MAX
++#endif
++
++#define RENKU_WIDTH 256u
++#define RENKU_HEIGHT 256u
++#define RENKU_MAX_IMAGES 3u
++#define RENKU_PRESENT_TIMEOUT_NS UINT64_C(1000000000)
++
++struct renku_surface_watch;
++
++/*
++ * Platform worker hooks. Start under the supplied view's window lock and
++ * establish a BMessenger-backed watch before that lock can be released.
++ * Validate the initial client size. Notify on detach/close or any resize,
++ * including when no presentation calls are active. Stop must unregister and
++ * drain callbacks. A failed start must leave no callback registered.
++ *
++ * Set fifo_paced only if renku_present_rgba presents in order with refresh
++ * pacing. Successful renku_present_rgba must synchronize the window draw and
++ * release all access to the source bytes before returning. The presenter
++ * owns its bitmap storage. The watch and presenter must outlive a closed view.
++ */
++extern enum renku_present_result
++renku_surface_watch_start(void *view, uint32_t width, uint32_t height,
++                          void (*notify)(void *, enum renku_present_result),
++                          void *data, struct renku_surface_watch **watch,
++                          bool *fifo_paced);
++
++extern void
++renku_surface_watch_stop(struct renku_surface_watch *watch);
++
++/*
++ * Native ANV hooks. The support predicate includes the private graphics gate,
++ * usable RGBA8 color and transfer support, and native synchronization.
++ * Acquisition signaling commits both supplied sync payloads or neither.
++ * It must neither wait for GPU work nor call platform code.
++ *
++ * Uncertain completion retains the swapchain pending native recovery.
++ * The caller must establish retirement before destroying its backing.
++ */
++VKAPI_ATTR VkResult VKAPI_CALL
++vkRenkuCreateWindowSurface(VkInstance instance, void *attached_view,
++                           const VkAllocationCallbacks *allocator,
++                           VkSurfaceKHR *surface);
++
++VkResult wsi_renkuos_init_wsi(struct wsi_device *wsi);
++void wsi_renkuos_finish_wsi(struct wsi_device *wsi);
++bool wsi_renkuos_is_surface(const VkIcdSurfaceBase *surface);
++void wsi_renkuos_surface_destroy(VkIcdSurfaceBase *surface);
++bool wsi_renkuos_is_swapchain(const struct wsi_swapchain *chain);
++
++VkResult
++wsi_renkuos_present_begin(struct wsi_swapchain *chain, uint32_t index,
++                          VkQueue queue, VkFence fence);
++void
++wsi_renkuos_present_submitted(struct wsi_swapchain *chain, uint32_t index);
++void
++wsi_renkuos_present_end(struct wsi_swapchain *chain, uint32_t index,
++                        VkResult result, bool submission_may_access_image);
++
++enum renku_image_state {
++   RENKU_IMAGE_AVAILABLE,
++   RENKU_IMAGE_ACQUIRED,
++   RENKU_IMAGE_SUBMITTING,
++   RENKU_IMAGE_GPU_PENDING,
++   RENKU_IMAGE_COPIED,
++   RENKU_IMAGE_FAILED,
++};
++
++struct renku_surface {
++   VkIcdSurfaceBase base;
++   VkAllocationCallbacks alloc;
++   struct renku_presenter *presenter;
++   struct renku_surface_watch *watch;
++
++   /* Protects surface state and the state of all its swapchains. */
++   pthread_mutex_t lock;
++   pthread_cond_t changed;
++   pthread_mutex_t presenter_lock;
++   uint32_t refs;
++   VkResult status;
++   bool fifo_paced;
++};
++
++struct renku_image {
++   struct wsi_image base;
++   struct renku_present_readback readback;
++   enum renku_image_state state;
++   VkQueue queue;
++   bool fence_submitted;
++   bool needs_drain;
++};
++
++struct renku_swapchain {
++   struct wsi_swapchain base;
++   struct renku_surface *surface;
++   struct renku_image images[RENKU_MAX_IMAGES];
++   VkResult status;
++   uint32_t next_image;
++   uint32_t acquire_users;
++   uint32_t present_users;
++   bool retired;
++   bool destroying;
++};
++
++static const VkExtent2D renku_extent = { RENKU_WIDTH, RENKU_HEIGHT };
++
++static const VkSurfaceFormatKHR renku_format = {
++   .format = VK_FORMAT_R8G8B8A8_UNORM,
++   .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
++};
++
++static VkResult
++renku_platform_result(enum renku_present_result result)
++{
++   switch (result) {
++   case RENKU_PRESENT_OK:
++      return VK_SUCCESS;
++   case RENKU_PRESENT_SURFACE_LOST:
++      return VK_ERROR_SURFACE_LOST_KHR;
++   case RENKU_PRESENT_OUT_OF_DATE:
++      return VK_ERROR_OUT_OF_DATE_KHR;
++   case RENKU_PRESENT_NO_MEMORY:
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   case RENKU_PRESENT_BUSY:
++      return VK_NOT_READY;
++   case RENKU_PRESENT_INVALID_IMAGE:
++   default:
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++}
++
++static void
++renku_surface_invalidate(struct renku_surface *surface, VkResult status)
++{
++   pthread_mutex_lock(&surface->lock);
++   if (surface->status == VK_SUCCESS || status == VK_ERROR_SURFACE_LOST_KHR)
++      surface->status = status;
++   pthread_cond_broadcast(&surface->changed);
++   pthread_mutex_unlock(&surface->lock);
++}
++
++static void
++renku_surface_changed(void *data, enum renku_present_result event)
++{
++   if (event == RENKU_PRESENT_SURFACE_LOST || event == RENKU_PRESENT_OUT_OF_DATE)
++      renku_surface_invalidate(data, renku_platform_result(event));
++}
++
++static VkResult
++renku_surface_status(struct renku_surface *surface)
++{
++   pthread_mutex_lock(&surface->lock);
++   VkResult result = surface->status;
++   pthread_mutex_unlock(&surface->lock);
++   return result;
++}
++
++static void
++renku_surface_unref(struct renku_surface *surface)
++{
++   pthread_mutex_lock(&surface->lock);
++   bool last = --surface->refs == 0;
++   pthread_mutex_unlock(&surface->lock);
++   if (!last)
++      return;
++
++   if (surface->watch)
++      renku_surface_watch_stop(surface->watch);
++   if (surface->presenter)
++      renku_presenter_destroy(surface->presenter);
++
++   pthread_mutex_destroy(&surface->presenter_lock);
++   pthread_cond_destroy(&surface->changed);
++   pthread_mutex_destroy(&surface->lock);
++   VkAllocationCallbacks alloc = surface->alloc;
++   vk_free(&alloc, surface);
++}
++
++static VkResult
++renku_init_condition(pthread_cond_t *condition)
++{
++   pthread_condattr_t attr;
++   if (pthread_condattr_init(&attr) != 0)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   /* The platform's pthread implementation must support monotonic condvars. */
++   int error = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
++   if (error == 0)
++      error = pthread_cond_init(condition, &attr);
++   pthread_condattr_destroy(&attr);
++   return error == 0 ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
++}
++
++bool
++wsi_renkuos_is_surface(const VkIcdSurfaceBase *surface)
++{
++   const uint32_t slot = RENKUOS_WSI_PLATFORM_INDEX;
++   return slot != UINT32_MAX && surface && (uint32_t)surface->platform == slot;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++vkRenkuCreateWindowSurface(VkInstance _instance, void *attached_view,
++                           const VkAllocationCallbacks *allocator,
++                           VkSurfaceKHR *out)
++{
++   VK_FROM_HANDLE(vk_instance, instance, _instance);
++   const uint32_t slot = RENKUOS_WSI_PLATFORM_INDEX;
++   *out = VK_NULL_HANDLE;
++
++   if (slot == UINT32_MAX)
++      return VK_ERROR_EXTENSION_NOT_PRESENT;
++   if (!attached_view)
++      return VK_ERROR_SURFACE_LOST_KHR;
++
++   const VkAllocationCallbacks *alloc = allocator ? allocator : &instance->alloc;
++   struct renku_surface *surface =
++      vk_zalloc(alloc, sizeof(*surface), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!surface)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   surface->base.platform = slot;
++   surface->alloc = *alloc;
++   surface->refs = 1;
++   surface->status = VK_SUCCESS;
++
++   VkResult result = VK_ERROR_INITIALIZATION_FAILED;
++   if (pthread_mutex_init(&surface->lock, NULL) != 0)
++      goto fail_free;
++
++   result = renku_init_condition(&surface->changed);
++   if (result != VK_SUCCESS)
++      goto fail_lock;
++
++   result = VK_ERROR_INITIALIZATION_FAILED;
++   if (pthread_mutex_init(&surface->presenter_lock, NULL) != 0)
++      goto fail_condition;
++
++   result = renku_platform_result(
++      renku_presenter_create(attached_view, RENKU_WIDTH, RENKU_HEIGHT,
++                             &surface->presenter));
++   if (result == VK_SUCCESS) {
++      result = renku_platform_result(
++         renku_surface_watch_start(attached_view, RENKU_WIDTH, RENKU_HEIGHT,
++                                   renku_surface_changed, surface,
++                                   &surface->watch, &surface->fifo_paced));
++   }
++
++   if (result == VK_SUCCESS)
++      result = renku_surface_status(surface);
++   if (result != VK_SUCCESS) {
++      renku_surface_unref(surface);
++      return result == VK_NOT_READY ? VK_ERROR_INITIALIZATION_FAILED : result;
++   }
++
++   *out = VkIcdSurfaceBase_to_handle(&surface->base);
++   return VK_SUCCESS;
++
++fail_condition:
++   pthread_cond_destroy(&surface->changed);
++fail_lock:
++   pthread_mutex_destroy(&surface->lock);
++fail_free:
++   vk_free(alloc, surface);
++   return result;
++}
++
++void
++wsi_renkuos_surface_destroy(VkIcdSurfaceBase *icd_surface)
++{
++   struct renku_surface *surface = (struct renku_surface *)icd_surface;
++   renku_surface_invalidate(surface, VK_ERROR_SURFACE_LOST_KHR);
++   renku_surface_unref(surface);
++}
++
++static VkResult
++renku_get_support(VkIcdSurfaceBase *icd_surface, struct wsi_device *wsi,
++                  uint32_t queue_family_index, VkBool32 *supported)
++{
++   struct renku_surface *surface = (struct renku_surface *)icd_surface;
++   VkResult result = renku_surface_status(surface);
++   *supported = result == VK_SUCCESS && surface->fifo_paced &&
++                wsi_renkuos_anv_present_supported(wsi, queue_family_index);
++   return result;
++}
++
++static VkResult
++renku_get_capabilities(VkIcdSurfaceBase *icd_surface,
++                       UNUSED struct wsi_device *wsi,
++                       const void *info_next, VkSurfaceCapabilities2KHR *caps)
++{
++   struct renku_surface *surface = (struct renku_surface *)icd_surface;
++   VkResult result = renku_surface_status(surface);
++   if (result != VK_SUCCESS)
++      return result;
++
++   caps->surfaceCapabilities = (VkSurfaceCapabilitiesKHR) {
++      .minImageCount = 2,
++      .maxImageCount = RENKU_MAX_IMAGES,
++      .currentExtent = renku_extent,
++      .minImageExtent = renku_extent,
++      .maxImageExtent = renku_extent,
++      .maxImageArrayLayers = 1,
++      .supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
++      .currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
++      .supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
++      .supportedUsageFlags = (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
++   };
++
++   const VkSurfacePresentModeKHR *mode =
++      vk_find_struct_const(info_next, SURFACE_PRESENT_MODE_EXT);
++
++   vk_foreach_struct(type, ext, caps->pNext) {
++      switch (type) {
++      case VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR:
++         ((VkImageUsageFlags2CreateInfoKHR *)ext)->usage =
++            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++         break;
++      case VK_STRUCTURE_TYPE_SURFACE_PROTECTED_CAPABILITIES_KHR:
++         ((VkSurfaceProtectedCapabilitiesKHR *)ext)->supportsProtected = VK_FALSE;
++         break;
++      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR: {
++         VkSurfacePresentScalingCapabilitiesKHR *scaling = ext;
++         scaling->supportedPresentScaling = 0;
++         scaling->supportedPresentGravityX = 0;
++         scaling->supportedPresentGravityY = 0;
++         scaling->minScaledImageExtent = renku_extent;
++         scaling->maxScaledImageExtent = renku_extent;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
++         VkSurfacePresentModeCompatibilityKHR *compat = ext;
++         bool fifo = surface->fifo_paced && mode &&
++                     mode->presentMode == VK_PRESENT_MODE_FIFO_KHR;
++         if (fifo && compat->pPresentModes && compat->presentModeCount)
++            compat->pPresentModes[0] = VK_PRESENT_MODE_FIFO_KHR;
++         compat->presentModeCount =
++            fifo && (!compat->pPresentModes || compat->presentModeCount) ? 1 : 0;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT: {
++         VkPresentTimingSurfaceCapabilitiesEXT *timing = ext;
++         timing->presentStageQueries = 0;
++         timing->presentTimingSupported = VK_FALSE;
++         timing->presentAtAbsoluteTimeSupported = VK_FALSE;
++         timing->presentAtRelativeTimeSupported = VK_FALSE;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_SWAPCHAIN_FLAGS_SURFACE_CAPABILITIES_EXT:
++         ((VkSwapchainFlagsSurfaceCapabilitiesEXT *)ext)->swapchainSupportedFlags = 0;
++         break;
++      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR:
++         ((VkSurfaceCapabilitiesPresentId2KHR *)ext)->presentId2Supported = VK_FALSE;
++         break;
++      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR:
++         ((VkSurfaceCapabilitiesPresentWait2KHR *)ext)->presentWait2Supported = VK_FALSE;
++         break;
++      default:
++         break;
++      }
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++renku_get_formats(VkIcdSurfaceBase *surface, UNUSED struct wsi_device *wsi,
++                  uint32_t *count, VkSurfaceFormatKHR *formats)
++{
++   VkResult result = renku_surface_status((struct renku_surface *)surface);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, formats, count);
++   vk_outarray_append_typed(VkSurfaceFormatKHR, &out, format) {
++      *format = renku_format;
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++renku_get_formats2(VkIcdSurfaceBase *surface, UNUSED struct wsi_device *wsi,
++                   UNUSED const void *info_next, uint32_t *count,
++                   VkSurfaceFormat2KHR *formats)
++{
++   VkResult result = renku_surface_status((struct renku_surface *)surface);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, formats, count);
++   vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, format) {
++      format->surfaceFormat = renku_format;
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++renku_get_present_modes(VkIcdSurfaceBase *icd_surface,
++                        UNUSED struct wsi_device *wsi, uint32_t *count,
++                        VkPresentModeKHR *modes)
++{
++   struct renku_surface *surface = (struct renku_surface *)icd_surface;
++   VkResult result = renku_surface_status(surface);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, out, modes, count);
++   if (surface->fifo_paced) {
++      vk_outarray_append_typed(VkPresentModeKHR, &out, mode) {
++         *mode = VK_PRESENT_MODE_FIFO_KHR;
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++renku_get_present_rectangles(VkIcdSurfaceBase *surface,
++                             UNUSED struct wsi_device *wsi, uint32_t *count,
++                             VkRect2D *rectangles)
++{
++   VkResult result = renku_surface_status((struct renku_surface *)surface);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VK_OUTARRAY_MAKE_TYPED(VkRect2D, out, rectangles, count);
++   vk_outarray_append_typed(VkRect2D, &out, rect) {
++      *rect = (VkRect2D) { .offset = { 0, 0 }, .extent = renku_extent };
++   }
++   return vk_outarray_status(&out);
++}
++
++/* Caller holds the surface mutex. A retired chain may present acquired images. */
++static VkResult
++renku_admission_status(const struct renku_swapchain *chain, bool acquiring)
++{
++   if (chain->surface->status != VK_SUCCESS)
++      return chain->surface->status;
++   if (chain->destroying || (acquiring && chain->retired))
++      return VK_ERROR_OUT_OF_DATE_KHR;
++   return chain->status;
++}
++
++static struct wsi_image *
++renku_get_image(struct wsi_swapchain *base, uint32_t index)
++{
++   struct renku_swapchain *chain = (struct renku_swapchain *)base;
++   return &chain->images[index].base;
++}
++
++static VkResult
++renku_acquire(struct wsi_swapchain *base,
++              const VkAcquireNextImageInfoKHR *info, uint32_t *out_index)
++{
++   struct renku_swapchain *chain = (struct renku_swapchain *)base;
++   struct renku_surface *surface = chain->surface;
++   struct timespec deadline;
++
++   if (info->timeout && info->timeout != UINT64_MAX) {
++      struct timespec start, duration;
++      if (clock_gettime(CLOCK_MONOTONIC, &start) != 0)
++         return VK_ERROR_OUT_OF_DATE_KHR;
++      timespec_from_nsec(&duration, info->timeout);
++      timespec_add(&deadline, &duration, &start);
++   }
++
++   pthread_mutex_lock(&surface->lock);
++   chain->acquire_users++;
++   VkResult result;
++
++   for (;;) {
++      result = renku_admission_status(chain, true);
++      if (result != VK_SUCCESS)
++         break;
++
++      uint32_t count = base->image_count;
++      uint32_t index = chain->next_image;
++      for (uint32_t n = 0; n < count; n++, index = (index + 1) % count) {
++         struct renku_image *image = &chain->images[index];
++         if (image->state != RENKU_IMAGE_AVAILABLE)
++            continue;
++
++         image->state = RENKU_IMAGE_ACQUIRED;
++         result = wsi_renkuos_anv_signal_acquire(base->device, info->semaphore,
++                                                info->fence);
++         if (result == VK_SUCCESS) {
++            chain->next_image = (index + 1) % count;
++            *out_index = index;
++         } else {
++            image->state = RENKU_IMAGE_AVAILABLE;
++            pthread_cond_broadcast(&surface->changed);
++         }
++         goto done;
++      }
++
++      if (info->timeout == 0) {
++         result = VK_NOT_READY;
++         break;
++      }
++
++      int error = info->timeout == UINT64_MAX
++         ? pthread_cond_wait(&surface->changed, &surface->lock)
++         : pthread_cond_timedwait(&surface->changed, &surface->lock, &deadline);
++      if (error != 0) {
++         result = renku_admission_status(chain, true);
++         if (result == VK_SUCCESS)
++            result = error == ETIMEDOUT ? VK_TIMEOUT : VK_ERROR_OUT_OF_DATE_KHR;
++         break;
++      }
++   }
++
++done:
++   if (--chain->acquire_users == 0 && chain->destroying)
++      pthread_cond_broadcast(&surface->changed);
++   pthread_mutex_unlock(&surface->lock);
++   return result;
++}
++
++static VkResult
++renku_release_images(struct wsi_swapchain *base, uint32_t count,
++                     const uint32_t *indices)
++{
++   struct renku_swapchain *chain = (struct renku_swapchain *)base;
++   struct renku_surface *surface = chain->surface;
++   pthread_mutex_lock(&surface->lock);
++
++   for (uint32_t i = 0; i < count; i++) {
++      uint32_t index = indices[i];
++      if (index >= base->image_count ||
++          chain->images[index].state != RENKU_IMAGE_ACQUIRED) {
++         pthread_mutex_unlock(&surface->lock);
++         return VK_ERROR_OUT_OF_DATE_KHR;
++      }
++   }
++
++   for (uint32_t i = 0; i < count; i++)
++      chain->images[indices[i]].state = RENKU_IMAGE_AVAILABLE;
++
++   pthread_cond_broadcast(&surface->changed);
++   pthread_mutex_unlock(&surface->lock);
++   return VK_SUCCESS;
++}
++
++VkResult
++wsi_renkuos_present_begin(struct wsi_swapchain *base, uint32_t index,
++                          VkQueue queue, VkFence fence)
++{
++   struct renku_swapchain *chain = (struct renku_swapchain *)base;
++   struct renku_surface *surface = chain->surface;
++   pthread_mutex_lock(&surface->lock);
++
++   VkResult result = renku_admission_status(chain, false);
++   if (result == VK_SUCCESS) {
++      if (index >= base->image_count || fence == VK_NULL_HANDLE ||
++          chain->images[index].state != RENKU_IMAGE_ACQUIRED) {
++         result = VK_ERROR_OUT_OF_DATE_KHR;
++      } else {
++         struct renku_image *image = &chain->images[index];
++         image->state = RENKU_IMAGE_SUBMITTING;
++         image->queue = queue;
++         image->readback.completion = fence;
++         image->fence_submitted = false;
++         image->needs_drain = false;
++         chain->present_users++;
++      }
++   }
++
++   pthread_mutex_unlock(&surface->lock);
++   return result;
++}
++
++void
++wsi_renkuos_present_submitted(struct wsi_swapchain *base, uint32_t index)
++{
++   struct renku_swapchain *chain = (struct renku_swapchain *)base;
++   struct renku_image *image = &chain->images[index];
++   pthread_mutex_lock(&chain->surface->lock);
++   assert(image->state == RENKU_IMAGE_SUBMITTING);
++   image->state = RENKU_IMAGE_GPU_PENDING;
++   image->fence_submitted = true;
++   image->needs_drain = true;
++   pthread_mutex_unlock(&chain->surface->lock);
++}
++
++static VkResult
++renku_queue_present(struct wsi_swapchain *base, uint32_t index,
++                    UNUSED uint64_t present_id,
++                    UNUSED const VkPresentRegionKHR *damage)
++{
++   struct renku_swapchain *chain = (struct renku_swapchain *)base;
++   struct renku_surface *surface = chain->surface;
++
++   if (index >= base->image_count)
++      return VK_ERROR_OUT_OF_DATE_KHR;
++
++   pthread_mutex_lock(&surface->lock);
++   struct renku_image *image = &chain->images[index];
++   VkResult result = renku_admission_status(chain, false);
++   if (result == VK_SUCCESS && image->state != RENKU_IMAGE_GPU_PENDING)
++      result = VK_ERROR_OUT_OF_DATE_KHR;
++   pthread_mutex_unlock(&surface->lock);
++
++   if (result != VK_SUCCESS)
++      return result;
++
++   VK_FROM_HANDLE(vk_device, device, base->device);
++   pthread_mutex_lock(&surface->presenter_lock);
++   result = renku_surface_status(surface);
++   if (result == VK_SUCCESS) {
++      result = renku_wait_and_present(
++         base->device, base->wsi->WaitForFences,
++         device->dispatch_table.InvalidateMappedMemoryRanges,
++         surface->presenter, &image->readback, RENKU_PRESENT_TIMEOUT_NS);
++   }
++   pthread_mutex_unlock(&surface->presenter_lock);
++
++   if (result == VK_ERROR_SURFACE_LOST_KHR || result == VK_ERROR_OUT_OF_DATE_KHR)
++      renku_surface_invalidate(surface, result);
++
++   pthread_mutex_lock(&surface->lock);
++   if (result == VK_SUCCESS) {
++      image->state = RENKU_IMAGE_COPIED;
++      image->needs_drain = false;
++   }
++   pthread_mutex_unlock(&surface->lock);
++
++   /* QueuePresentKHR cannot return the bridge's backpressure statuses. */
++   switch (result) {
++   case VK_SUCCESS:
++   case VK_ERROR_SURFACE_LOST_KHR:
++   case VK_ERROR_OUT_OF_DATE_KHR:
++   case VK_ERROR_OUT_OF_HOST_MEMORY:
++   case VK_ERROR_OUT_OF_DEVICE_MEMORY:
++   case VK_ERROR_DEVICE_LOST:
++      return result;
++   default:
++      return VK_ERROR_OUT_OF_DATE_KHR;
++   }
++}
++
++void
++wsi_renkuos_present_end(struct wsi_swapchain *base, uint32_t index,
++                        VkResult result, bool submission_may_access_image)
++{
++   struct renku_swapchain *chain = (struct renku_swapchain *)base;
++   struct renku_surface *surface = chain->surface;
++   struct renku_image *image = &chain->images[index];
++
++   pthread_mutex_lock(&surface->lock);
++   assert(chain->present_users > 0);
++   if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) &&
++       image->state == RENKU_IMAGE_COPIED) {
++      image->state = RENKU_IMAGE_AVAILABLE;
++   } else {
++      if (image->state == RENKU_IMAGE_SUBMITTING && submission_may_access_image)
++         image->needs_drain = true;
++      image->state = RENKU_IMAGE_FAILED;
++      if (chain->status == VK_SUCCESS) {
++         chain->status = result == VK_ERROR_DEVICE_LOST
++            ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DATE_KHR;
++      }
++   }
++   chain->present_users--;
++   pthread_cond_broadcast(&surface->changed);
++   pthread_mutex_unlock(&surface->lock);
++}
++
++static VkResult
++renku_destroy_swapchain(struct wsi_swapchain *base,
++                        UNUSED const VkAllocationCallbacks *allocator)
++{
++   struct renku_swapchain *chain = (struct renku_swapchain *)base;
++   struct renku_surface *surface = chain->surface;
++   VkAllocationCallbacks alloc = base->alloc;
++
++   pthread_mutex_lock(&surface->lock);
++   chain->destroying = true;
++   pthread_cond_broadcast(&surface->changed);
++   bool active = chain->acquire_users || chain->present_users;
++   pthread_mutex_unlock(&surface->lock);
++   if (active)
++      return VK_ERROR_OUT_OF_DATE_KHR;
++
++   // Check the entire chain before releasing any backing. A timeout or
++   // device loss does not establish that GPU access has stopped.
++   for (uint32_t i = 0; i < base->image_count; i++) {
++      struct renku_image *image = &chain->images[i];
++      if (!image->needs_drain)
++         continue;
++      if (!image->fence_submitted)
++         return VK_ERROR_DEVICE_LOST;
++      VkResult result = base->wsi->WaitForFences(base->device, 1,
++         &image->readback.completion, VK_TRUE, RENKU_PRESENT_TIMEOUT_NS);
++      if (result != VK_SUCCESS)
++         return result;
++   }
++
++   for (uint32_t i = 0; i < base->image_count; i++) {
++      struct renku_image *image = &chain->images[i];
++      if (image->base.image != VK_NULL_HANDLE)
++         wsi_destroy_image(base, &image->base);
++   }
++
++   wsi_swapchain_finish(base);
++   vk_free(&alloc, chain);
++   renku_surface_unref(surface);
++   return VK_SUCCESS;
++}
++
++bool
++wsi_renkuos_is_swapchain(const struct wsi_swapchain *chain)
++{
++   return chain && chain->destroy == renku_destroy_swapchain;
++}
++
++static VkResult
++renku_init_readback(struct wsi_swapchain *base, struct renku_image *image)
++{
++   if (image->base.blit.buffer == VK_NULL_HANDLE ||
++       image->base.blit.memory == VK_NULL_HANDLE || !image->base.cpu_map)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   VkMemoryRequirements req;
++   base->wsi->GetBufferMemoryRequirements(base->device, image->base.blit.buffer,
++                                          &req);
++   const size_t size = req.size;
++   const size_t stride = base->image_info.linear_stride;
++   if ((VkDeviceSize)size != req.size || stride < RENKU_WIDTH * 4u ||
++       stride > SIZE_MAX / RENKU_HEIGHT ||
++       size < (RENKU_HEIGHT - 1u) * stride + RENKU_WIDTH * 4u)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   image->readback = (struct renku_present_readback) {
++      .memory = image->base.blit.memory,
++      .mapping = image->base.cpu_map,
++      .allocation_size = size,
++      .pixel_offset = 0,
++      .stride = stride,
++      /* Invalidate conservatively, including on host-coherent allocations. */
++      .coherent = VK_FALSE,
++   };
++   return VK_SUCCESS;
++}
++
++static VkResult
++renku_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device,
++                      struct wsi_device *wsi, const VkSwapchainCreateInfoKHR *info,
++                      const VkAllocationCallbacks *allocator,
++                      struct wsi_swapchain **out)
++{
++   struct renku_surface *surface = (struct renku_surface *)icd_surface;
++   *out = NULL;
++
++   pthread_mutex_lock(&surface->lock);
++   if (info->oldSwapchain != VK_NULL_HANDLE) {
++      VK_FROM_HANDLE(wsi_swapchain, old_base, info->oldSwapchain);
++      assert(wsi_renkuos_is_swapchain(old_base));
++      struct renku_swapchain *old = (struct renku_swapchain *)old_base;
++      assert(old->surface == surface);
++      old->retired = true;
++      pthread_cond_broadcast(&surface->changed);
++   }
++   VkResult result = surface->status;
++   pthread_mutex_unlock(&surface->lock);
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (info->imageExtent.width != RENKU_WIDTH ||
++       info->imageExtent.height != RENKU_HEIGHT)
++      return VK_ERROR_OUT_OF_DATE_KHR;
++
++   if (!surface->fifo_paced || info->presentMode != VK_PRESENT_MODE_FIFO_KHR ||
++       info->minImageCount < 2 || info->minImageCount > RENKU_MAX_IMAGES ||
++       info->imageFormat != renku_format.format ||
++       info->imageColorSpace != renku_format.colorSpace ||
++       info->imageArrayLayers != 1 ||
++       (info->imageUsage & ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) ||
++       !(info->imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
++       info->preTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ||
++       info->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ||
++       info->imageSharingMode != VK_SHARING_MODE_EXCLUSIVE || info->flags != 0)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   struct renku_swapchain *chain =
++      vk_zalloc(allocator, sizeof(*chain), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!chain)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   const struct wsi_cpu_image_params params = {
++      .base.image_type = WSI_IMAGE_TYPE_CPU,
++   };
++
++   result = wsi_swapchain_init(wsi, &chain->base, device, info,
++                              &params.base, allocator);
++   if (result != VK_SUCCESS)
++      goto fail_free;
++
++   if (chain->base.blit.type != WSI_SWAPCHAIN_BUFFER_BLIT) {
++      result = VK_ERROR_INITIALIZATION_FAILED;
++      goto fail_finish;
++   }
++
++   chain->surface = surface;
++   chain->base.destroy = renku_destroy_swapchain;
++   chain->base.get_wsi_image = renku_get_image;
++   chain->base.acquire_next_image = renku_acquire;
++   chain->base.release_images = renku_release_images;
++   chain->base.queue_present = renku_queue_present;
++   chain->base.present_mode = VK_PRESENT_MODE_FIFO_KHR;
++   chain->base.image_count = info->minImageCount;
++
++   uint32_t created = 0;
++   while (created < chain->base.image_count) {
++      struct renku_image *image = &chain->images[created];
++      result = wsi_create_image(&chain->base, &chain->base.image_info, &image->base);
++      if (result != VK_SUCCESS)
++         goto fail_images;
++      created++;
++
++      result = renku_init_readback(&chain->base, image);
++      if (result != VK_SUCCESS)
++         goto fail_images;
++   }
++
++   pthread_mutex_lock(&surface->lock);
++   result = surface->status;
++   if (result == VK_SUCCESS)
++      surface->refs++;
++   pthread_mutex_unlock(&surface->lock);
++   if (result != VK_SUCCESS)
++      goto fail_images;
++
++   *out = &chain->base;
++   return VK_SUCCESS;
++
++fail_images:
++   while (created > 0)
++      wsi_destroy_image(&chain->base, &chain->images[--created].base);
++fail_finish:
++   wsi_swapchain_finish(&chain->base);
++fail_free:
++   vk_free(allocator, chain);
++   return result;
++}
++
++static struct wsi_interface renku_interface = {
++   .get_support = renku_get_support,
++   .get_capabilities2 = renku_get_capabilities,
++   .get_formats = renku_get_formats,
++   .get_formats2 = renku_get_formats2,
++   .get_present_modes = renku_get_present_modes,
++   .get_present_rectangles = renku_get_present_rectangles,
++   .create_swapchain = renku_create_swapchain,
++};
++
++VkResult
++wsi_renkuos_init_wsi(struct wsi_device *wsi)
++{
++   const uint32_t slot = RENKUOS_WSI_PLATFORM_INDEX;
++   if (slot == UINT32_MAX)
++      return VK_SUCCESS;
++   if (slot >= ARRAY_SIZE(wsi->wsi) || wsi->wsi[slot])
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   wsi->wsi[slot] = &renku_interface;
++   return VK_SUCCESS;
++}
++
++void
++wsi_renkuos_finish_wsi(struct wsi_device *wsi)
++{
++   const uint32_t slot = RENKUOS_WSI_PLATFORM_INDEX;
++   if (slot < ARRAY_SIZE(wsi->wsi) && wsi->wsi[slot] == &renku_interface)
++      wsi->wsi[slot] = NULL;
++}

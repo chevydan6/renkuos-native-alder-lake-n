@@ -1,0 +1,97 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+if [ "$#" -ne 6 ]; then
+	echo "Usage: $0 <source-git-repo> <cmake> <ninja> \\" >&2
+	echo "  <toolchain-file> <vulkan-headers-dir> <output-library>" >&2
+	exit 2
+fi
+
+source_repository=$1
+cmake=$2
+ninja=$3
+toolchain_file=$4
+vulkan_headers_dir=$5
+output_library=$6
+source_commit=9e9518d2cf00054a220ae1a40f4406804b420ef5
+script_dir=$(cd "$(dirname "$0")" && pwd)
+patch_file="$script_dir/patches/1.4.363/0001-haiku-core-runtime.patch"
+output_directory=$(dirname "$output_library")
+jobs=${HAIKU_VULKAN_LOADER_JOBS:-4}
+
+for input in "$source_repository" "$toolchain_file" "$vulkan_headers_dir"; do
+	if [ ! -e "$input" ]; then
+		echo "Required Vulkan loader build input does not exist: $input" >&2
+		exit 1
+	fi
+done
+
+# Jam can pass its project-relative default from generated/. CMake resolves
+# relative toolchain files against its build directory, so make the path
+# absolute while preserving a caller-selected symlink path for relative
+# includes inside custom toolchain files.
+case "$toolchain_file" in
+	/*) ;;
+	*) toolchain_file="$PWD/$toolchain_file" ;;
+esac
+
+for tool in "$cmake" "$ninja"; do
+	if ! command -v "$tool" >/dev/null 2>&1 && [ ! -x "$tool" ]; then
+		echo "Required build tool is not executable or in PATH: $tool" >&2
+		exit 1
+	fi
+done
+
+actual_commit=$(git -C "$source_repository" rev-parse HEAD)
+if [ "$actual_commit" != "$source_commit" ]; then
+	echo "Expected Vulkan-Loader commit $source_commit, found $actual_commit" >&2
+	exit 1
+fi
+
+mkdir -p "$output_directory"
+# Keep the extracted source out of the RenkuOS checkout. When Git sees an
+# untracked source archive under the checkout (for example generated/),
+# `git apply` can report success while silently skipping those ignored paths.
+work_directory=$(mktemp -d "/tmp/vulkan-loader-build.XXXXXX")
+trap 'rm -rf "$work_directory"' EXIT
+source_directory="$work_directory/source"
+build_directory="$work_directory/build"
+mkdir -p "$source_directory" "$build_directory"
+
+git -C "$source_repository" archive --format=tar "$source_commit" \
+	| tar -xf - -C "$source_directory"
+(
+	cd "$source_directory"
+	git apply --unidiff-zero --check --whitespace=error -p1 "$patch_file"
+	git apply --unidiff-zero --whitespace=error -p1 "$patch_file"
+)
+if ! grep -Fq 'Haiku build: native window-system integration is not configured' \
+	"$source_directory/CMakeLists.txt"; then
+	echo "Vulkan loader Haiku patch was not applied to extracted source" >&2
+	exit 1
+fi
+
+"$cmake" -S "$source_directory" -B "$build_directory" -G Ninja \
+	-DCMAKE_MAKE_PROGRAM="$ninja" \
+	-DCMAKE_TOOLCHAIN_FILE="$toolchain_file" \
+	-DCMAKE_BUILD_TYPE=Release \
+	-DVulkanHeaders_DIR="$vulkan_headers_dir" \
+	-DBUILD_TESTS=OFF \
+	-DLOADER_CODEGEN=OFF
+"$cmake" --build "$build_directory" --parallel "$jobs" --verbose
+
+built_library="$build_directory/loader/libvulkan.so.1.4.363"
+if [ ! -f "$built_library" ]; then
+	echo "CMake build did not produce $built_library" >&2
+	exit 1
+fi
+"$script_dir/../../build/scripts/test_vulkan_loader_execstack" \
+	"${READELF:-readelf}" "$built_library"
+install -m 0755 "$built_library" "$output_library"
+printf 'Vulkan-Loader source commit: %s\n' "$source_commit"
+printf 'Haiku patch SHA-256: '
+sha256sum "$patch_file"
+printf 'Built loader SHA-256: '
+sha256sum "$output_library"

@@ -1,0 +1,82 @@
+<!-- SPDX-License-Identifier: MIT -->
+# Intel N100 graphics source • V164
+
+This directory contains the native graphics changes for the Intel N100
+(8086:46d1) on RenkuOS. The source is public. GPU queue admission is
+still restricted to the private test configuration.
+
+- [Memory owner, command validation and execution](Source/src/add-ons/kernel/bus_managers/intel_memory_owner/)
+- [Display driver](Source/src/add-ons/kernel/drivers/graphics/intel_extreme/) and [accelerant](Source/src/add-ons/accelerants/intel_extreme/)
+- [Private graphics interfaces](Source/headers/private/graphics/intel_extreme/)
+- [Mesa 26.3.0 ANV patches](Source/3rdparty/mesa/patches/mesa-26.3.0/) and [Vulkan loader](Source/3rdparty/vulkan-loader/)
+- [Graphics regression tests](Source/src/tests/add-ons/kernel/drivers/graphics/)
+
+## Reconstruct the graphics sources
+
+Use a new directory. The commands below assume this repository is the
+current directory. The pinned base is available from the public Source fork.
+
+```sh
+overlay="$PWD/native/v164"
+(cd "$overlay/Source" && sha256sum -c ../SHA256SUMS)
+git clone --filter=blob:none --no-checkout https://github.com/chevydan6/Source.git ../renku-v164
+git -C ../renku-v164 checkout --detach d1c95db0420a50a429fef33d899baae22e6b0ce3
+cp -a "$overlay/Source/." ../renku-v164/
+cd ../renku-v164
+sha256sum -c "$overlay/SHA256SUMS"
+```
+
+The overlay contains 593 added or modified graphics, packaging and test
+files from source revision `5d2cddbbd32aaf36184569e9bfc2497a256ad8e4`.
+It omits unrelated media server changes and local operations material.
+The revision identifies the original integration checkout. This repository
+has its own commit history. See [source commit attribution](CONTRIBUTORS.txt).
+Original copyright notices and licenses apply to each file.
+
+With a configured x86_64 Haiku build tree, run
+`jam -j6 intel_memory_owner intel_extreme` from the configured build directory.
+The Mesa and loader builds are separate. See the [ANV packaging notes](Source/3rdparty/mesa/packaging/)
+and [patch application script](Source/build/scripts/apply_mesa_anv_patches).
+The test harness also uses external capture files. This publication contains
+no game assets, operational logs, private boot images or prebuilt driver binaries.
+
+## Standalone binding regression
+
+Run from the overlay's Source directory or the reconstructed source root.
+
+```sh
+owner=src/add-ons/kernel/bus_managers/intel_memory_owner
+testfile=src/tests/add-ons/kernel/drivers/graphics/k-frame/mesh_bindings_test.cpp
+clang++ -std=c++17 -Wall -Wextra -Werror -O1 -I"$owner" "$testfile" -o mesh-bindings-test
+./mesh-bindings-test
+```
+
+## Verification scope
+
+V163 rejected a 33,396-dword primary at the binding capture guard of
+32,768 dwords. V164 uses the analyzer's 1 MiB primary bound through mesh
+capture and packing, preserves full-width packet positions and keeps draw,
+mapping and byte limits independent. A separate host replay with synthetic
+index and descriptor contents exposed pressure on the temporary span list.
+V164 budgets 4,096 spans while retaining the 512 KiB frozen source limit.
+
+The original V164 checkout passed 117 owner scenarios in each of the normal,
+ASan and UBSan configurations, the frame regressions, 305 Python checks,
+the Haiku driver build and offline package checks. The large-batch replay
+used modeled resources and retirement. The standalone binding regression
+also passed in all three modes from this exported source.
+
+Physical V164 qualification stopped before boot. Earlier hardware results
+remain specific to their own builds. V163 passed 14 RenkuMark checks,
+V162 completed the two-launch Quake II protocol at 640×480, and V154
+passed the selected 15 CTS cases and four diagnostics. These measurements
+do not establish Vulkan conformance.
+
+### Original build identities
+
+| Artifact | SHA-256 |
+| --- | --- |
+| intel_memory_owner | `f7a2328b2ef104a757c4ecb3f65921b373c38a167d7f788a2a5b2b2a8bee6855` |
+| intel_extreme | `61dfa5ffaa62c8967429092dca23f9d99daf1911893286a16dd2406d79c52f7f` |
+| libvulkan_intel.so | `8640fd93baf6df76c9294ce584d8e5f32ee8cf7827ed7b6d8b257f0eb6a2a950` |
+| Mesa patch series through 0085 | `65faaea5ca4afbc6337d1247ddbe805fc874106796e8b0ee51ae422949592c46` |

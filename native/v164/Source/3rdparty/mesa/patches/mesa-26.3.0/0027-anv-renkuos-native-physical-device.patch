@@ -1,0 +1,561 @@
+From: Codex <codex@openai.com>
+Subject: [PATCH] anv: create gated RenkuOS physical devices
+
+---
+diff --git a/src/intel/vulkan/anv_renkuos_discovery.c b/src/intel/vulkan/anv_renkuos_discovery.c
+--- a/src/intel/vulkan/anv_renkuos_discovery.c
++++ b/src/intel/vulkan/anv_renkuos_discovery.c
+@@ -23,0 +24,62 @@
++struct anv_renkuos_candidate {
++   const char *path;
++};
++
++static VkResult
++anv_renkuos_create_physical_device(
++   struct vk_instance *vk_instance,
++   const struct intel_render_device_info *info,
++   int fd,
++   struct vk_physical_device **out,
++   void *userdata)
++{
++   const struct anv_renkuos_candidate *candidate = userdata;
++   return anv_physical_device_try_create_renkuos(
++      vk_instance, candidate->path, fd, info, out);
++}
++
++static void
++anv_renkuos_destroy_physical_devices(struct vk_instance *vk_instance)
++{
++   list_for_each_entry_safe(struct vk_physical_device, physical_device,
++                            &vk_instance->physical_devices.list, link) {
++      list_del(&physical_device->link);
++      anv_physical_device_destroy(physical_device);
++   }
++}
++
++VkResult
++anv_renkuos_create_physical_device_if_supported(
++   struct vk_instance *instance,
++   const struct intel_render_device_info *info,
++   uint32_t backend_operations,
++   int fd,
++   anv_renkuos_create_physical_device_fn create_physical_device,
++   anv_renkuos_close_fd_fn close_fd,
++   void *userdata)
++{
++   if (fd < 0)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   if (close_fd == NULL)
++      close_fd = close;
++
++   VkResult result = VK_SUCCESS;
++   struct vk_physical_device *physical_device = NULL;
++   if (instance == NULL || create_physical_device == NULL) {
++      result = VK_ERROR_INITIALIZATION_FAILED;
++   } else if (anv_renkuos_device_can_create_vulkan(info, backend_operations)) {
++      result = create_physical_device(instance, info, fd,
++                                      &physical_device, userdata);
++      if (result == VK_SUCCESS && physical_device == NULL)
++         result = vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
++      if (result == VK_SUCCESS)
++         list_addtail(&physical_device->link, &instance->physical_devices.list);
++   }
++
++   /* This helper owns the scanned descriptor on every path. */
++   if (close_fd(fd) != 0 && result == VK_SUCCESS)
++      result = VK_ERROR_UNKNOWN;
++   return result;
++}
++
+@@ -25,4 +87,2 @@
+- * This stage only connects discovery. The kernel query currently reports no
+- * rendering operations, and ANV has no native object/VM/queue/sync backend.
+- * Keep the ICD enumerating successfully while refusing to manufacture a
+- * Vulkan physical device from a discovery-only node.
++ * RenkuOS candidates are only added after both the native device ABI and the
++ * complete ANV backend report the operations required by Vulkan.
+@@ -33,2 +92,0 @@
+-   (void)vk_instance;
+-
+@@ -61,11 +119,14 @@
+-      close(fd);
+-
+-      uint32_t backend_operations = anv_renkuos_backend_operation_mask();
+-      if (status == B_OK &&
+-          anv_renkuos_device_can_create_vulkan(&info, backend_operations)) {
+-         /*
+-          * Physical-device construction remains gated until its native
+-          * parameter and memory initialization path is connected.
+-          */
+-         closedir(directory);
+-         return VK_ERROR_INCOMPATIBLE_DRIVER;
++      if (status == B_OK) {
++         struct anv_renkuos_candidate candidate = {
++            .path = path,
++         };
++         VkResult result = anv_renkuos_create_physical_device_if_supported(
++            vk_instance, &info, anv_renkuos_backend_operation_mask(), fd,
++            anv_renkuos_create_physical_device, close, &candidate);
++         if (result != VK_SUCCESS) {
++            closedir(directory);
++            anv_renkuos_destroy_physical_devices(vk_instance);
++            return result;
++         }
++      } else {
++         close(fd);
+diff --git a/src/intel/vulkan/anv_renkuos_discovery.h b/src/intel/vulkan/anv_renkuos_discovery.h
+--- a/src/intel/vulkan/anv_renkuos_discovery.h
++++ b/src/intel/vulkan/anv_renkuos_discovery.h
+@@ -6,0 +7 @@
++#include <vulkan/vulkan.h>
+@@ -7,0 +9,11 @@
++
++struct vk_instance;
++struct vk_physical_device;
++
++typedef VkResult (*anv_renkuos_create_physical_device_fn)(
++   struct vk_instance *instance,
++   const struct intel_render_device_info *info,
++   int fd,
++   struct vk_physical_device **out,
++   void *userdata);
++typedef int (*anv_renkuos_close_fd_fn)(int fd);
+@@ -24,0 +37,16 @@
++
++/* RenderDevice currently provides no external memory or sync handle transport. */
++static inline bool
++anv_renkuos_external_sharing_supported(void)
++{
++   return false;
++}
++
++VkResult anv_renkuos_create_physical_device_if_supported(
++   struct vk_instance *instance,
++   const struct intel_render_device_info *info,
++   uint32_t backend_operations,
++   int fd,
++   anv_renkuos_create_physical_device_fn create_physical_device,
++   anv_renkuos_close_fd_fn close_fd,
++   void *userdata);
+diff --git a/src/intel/vulkan/tests/anv_renkuos_discovery_test.c b/src/intel/vulkan/tests/anv_renkuos_discovery_test.c
+--- a/src/intel/vulkan/tests/anv_renkuos_discovery_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_discovery_test.c
+@@ -5,0 +6 @@
++#include "anv_private.h"
+@@ -8,0 +10,2 @@
++#include <fcntl.h>
++#include <unistd.h>
+@@ -10,0 +14,39 @@
++
++struct fake_create_context {
++   struct vk_physical_device *physical_device;
++   bool fail;
++   bool saw_open_fd;
++   int duplicate_fd;
++};
++
++static int close_calls;
++
++static int
++counted_close(int fd)
++{
++   close_calls++;
++   return close(fd);
++}
++
++static VkResult
++fake_create_physical_device(struct vk_instance *instance,
++                            const struct intel_render_device_info *info,
++                            int fd,
++                            struct vk_physical_device **out,
++                            void *userdata)
++{
++   struct fake_create_context *context = userdata;
++   (void)instance;
++   (void)info;
++   CHECK(fcntl(fd, F_GETFD) >= 0);
++   context->saw_open_fd = true;
++   context->duplicate_fd = dup(fd);
++   CHECK(context->duplicate_fd >= 0);
++   if (context->fail) {
++      close(context->duplicate_fd);
++      context->duplicate_fd = -1;
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++   *out = context->physical_device;
++   return VK_SUCCESS;
++}
+@@ -29,0 +72 @@
++   CHECK(!anv_renkuos_external_sharing_supported());
+@@ -67,0 +111,69 @@
++
++   /* The current kernel/backend capability set must not invoke construction. */
++   struct anv_instance instance = { 0 };
++   struct vk_physical_device physical_device = { 0 };
++   struct fake_create_context context = {
++      .physical_device = &physical_device,
++      .duplicate_fd = -1,
++   };
++   list_inithead(&instance.vk.physical_devices.list);
++   list_inithead(&physical_device.link);
++   info = (struct intel_render_device_info) {
++      .struct_size = sizeof(info),
++      .abi_version = INTEL_RENDER_ABI_VERSION_1,
++      .vendor_id = 0x8086,
++      .device_id = INTEL_RENDER_N100_DEVICE_ID,
++      .graphics_generation = 12,
++      .capabilities = INTEL_RENDER_CAP_BUFFER_OBJECTS |
++                      INTEL_RENDER_CAP_VM_BIND |
++                      INTEL_RENDER_CAP_QUEUE_SUBMIT |
++                      INTEL_RENDER_CAP_SYNCHRONIZATION,
++      .engine_mask = INTEL_RENDER_ENGINE_RENDER,
++   };
++
++   int fds[2];
++   CHECK(pipe(fds) == 0);
++   close_calls = 0;
++   CHECK(anv_renkuos_create_physical_device_if_supported(
++      &instance.vk, &info, anv_renkuos_backend_operation_mask(), fds[0],
++      fake_create_physical_device, counted_close, &context) == VK_SUCCESS);
++   CHECK(close_calls == 1);
++   CHECK(fcntl(fds[0], F_GETFD) == -1);
++   CHECK(!context.saw_open_fd);
++   CHECK(list_is_empty(&instance.vk.physical_devices.list));
++   close(fds[1]);
++
++   /* The fd remains live through constructor duplication and closes once. */
++   CHECK(pipe(fds) == 0);
++   close_calls = 0;
++   context.saw_open_fd = false;
++   CHECK(anv_renkuos_create_physical_device_if_supported(
++      &instance.vk, &info, all_operations, fds[0],
++      fake_create_physical_device, counted_close, &context) == VK_SUCCESS);
++   CHECK(context.saw_open_fd);
++   CHECK(close_calls == 1);
++   CHECK(fcntl(fds[0], F_GETFD) == -1);
++   CHECK(fcntl(context.duplicate_fd, F_GETFD) >= 0);
++   CHECK(!list_is_empty(&instance.vk.physical_devices.list));
++   CHECK(list_first_entry(&instance.vk.physical_devices.list,
++                          struct vk_physical_device, link) ==
++         &physical_device);
++   close(context.duplicate_fd);
++   close(fds[1]);
++   list_del(&physical_device.link);
++
++   /* A failed constructor still transfers and closes the candidate fd once. */
++   CHECK(pipe(fds) == 0);
++   close_calls = 0;
++   context.fail = true;
++   context.saw_open_fd = false;
++   CHECK(anv_renkuos_create_physical_device_if_supported(
++      &instance.vk, &info, all_operations, fds[0],
++      fake_create_physical_device, counted_close, &context) ==
++      VK_ERROR_INITIALIZATION_FAILED);
++   CHECK(context.saw_open_fd);
++   CHECK(context.duplicate_fd == -1);
++   CHECK(close_calls == 1);
++   CHECK(fcntl(fds[0], F_GETFD) == -1);
++   CHECK(list_is_empty(&instance.vk.physical_devices.list));
++   close(fds[1]);
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -77,0 +78,3 @@
++#ifdef ANV_USE_RENKUOS_DISCOVERY
++#include "anv_renkuos_discovery.h"
++#endif
+@@ -1851,0 +1855,4 @@
++VkResult anv_physical_device_try_create_renkuos(
++   struct vk_instance *vk_instance, const char *path, int fd,
++   const struct intel_render_device_info *render_info,
++   struct vk_physical_device **out);
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -368,0 +369,7 @@
++#if DETECT_OS_HAIKU
++   const bool external_handles_supported =
++      device->info.kmd_type != INTEL_KMD_TYPE_RENKUOS ||
++      anv_renkuos_external_sharing_supported();
++#else
++   const bool external_handles_supported = true;
++#endif
+@@ -399,6 +406,6 @@
+-      .KHR_external_fence                    = true,
+-      .KHR_external_fence_fd                 = true,
+-      .KHR_external_memory                   = true,
+-      .KHR_external_memory_fd                = true,
+-      .KHR_external_semaphore                = true,
+-      .KHR_external_semaphore_fd             = true,
++      .KHR_external_fence                    = external_handles_supported,
++      .KHR_external_fence_fd                 = external_handles_supported,
++      .KHR_external_memory                   = external_handles_supported,
++      .KHR_external_memory_fd                = external_handles_supported,
++      .KHR_external_semaphore                = external_handles_supported,
++      .KHR_external_semaphore_fd             = external_handles_supported,
+@@ -562 +569 @@
+-      .EXT_external_memory_acquire_unmodified = true,
++      .EXT_external_memory_acquire_unmodified = external_handles_supported,
+@@ -565 +572,2 @@
+-      .EXT_external_memory_host              = device->info.has_userptr_uapi,
++      .EXT_external_memory_host              = external_handles_supported &&
++                                                device->info.has_userptr_uapi,
+@@ -3382,0 +3391,212 @@
++#ifdef ANV_USE_RENKUOS_DISCOVERY
++VkResult
++anv_physical_device_try_create_renkuos(
++   struct vk_instance *vk_instance,
++   const char *path,
++   int fd,
++   const struct intel_render_device_info *render_info,
++   struct vk_physical_device **out)
++{
++   struct anv_instance *instance =
++      container_of(vk_instance, struct anv_instance, vk);
++   struct intel_device_info devinfo;
++   VkResult result;
++   int device_fd = dup(fd);
++
++   if (device_fd < 0)
++      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   if (render_info == NULL || path == NULL || out == NULL ||
++       !anv_renkuos_device_can_create_vulkan(
++          render_info, anv_renkuos_backend_operation_mask()) ||
++       !intel_get_device_info_from_pci_id(render_info->device_id, &devinfo)) {
++      result = VK_ERROR_INCOMPATIBLE_DRIVER;
++      goto fail_fd;
++   }
++
++   devinfo.kmd_type = INTEL_KMD_TYPE_RENKUOS;
++   if (devinfo.ver < 9 || devinfo.ver > 30 ||
++       !devinfo.has_context_isolation) {
++      result = VK_ERROR_INCOMPATIBLE_DRIVER;
++      goto fail_fd;
++   }
++
++   if (devinfo.verx10 == 120)
++      BITSET_CLEAR(devinfo.workarounds, INTEL_WA_16013994831);
++
++   struct anv_physical_device *device =
++      vk_zalloc(&instance->vk.alloc, sizeof(*device), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (device == NULL) {
++      result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto fail_fd;
++   }
++
++   struct vk_physical_device_dispatch_table dispatch_table;
++   vk_physical_device_dispatch_table_from_entrypoints(
++      &dispatch_table, &anv_physical_device_entrypoints, true);
++   vk_physical_device_dispatch_table_from_entrypoints(
++      &dispatch_table, &wsi_physical_device_entrypoints, false);
++
++   result = vk_physical_device_init(&device->vk, &instance->vk,
++                                    NULL, NULL, NULL,
++                                    &dispatch_table);
++   if (result != VK_SUCCESS) {
++      vk_error(instance, result);
++      goto fail_alloc;
++   }
++   device->instance = instance;
++   device->local_fd = -1;
++   device->master_fd = -1;
++
++   if (strlen(path) >= ARRAY_SIZE(device->path)) {
++      result = VK_ERROR_INCOMPATIBLE_DRIVER;
++      goto fail_base;
++   }
++   snprintf(device->path, ARRAY_SIZE(device->path), "%s", path);
++
++   device->info = devinfo;
++   device->kmd_backend = anv_kmd_backend_get(device->info.kmd_type);
++   if (!anv_kmd_backend_is_complete(device->kmd_backend)) {
++      result = vk_error(instance, VK_ERROR_INCOMPATIBLE_DRIVER);
++      goto fail_base;
++   }
++
++   device->local_fd = device_fd;
++   device_fd = -1;
++   device->master_fd = -1;
++
++   result = anv_physical_device_get_parameters(device);
++   if (result != VK_SUCCESS)
++      goto fail_base;
++
++   result = anv_physical_device_init_drirc(device);
++   if (result != VK_SUCCESS)
++      goto fail_base;
++
++   device->gtt_size = device->info.gtt_size ? device->info.gtt_size :
++                                              device->info.aperture_bytes;
++   if (device->gtt_size < (4ULL << 30)) {
++      result = vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
++                         "RenkuOS ANV reports an insufficient GTT size");
++      goto fail_drirc;
++   }
++
++   /* RenderDevice does not expose protected contexts, HuC or timestamp reads. */
++   device->has_protected_contexts = false;
++   device->has_huc = false;
++   device->has_astc_ldr =
++      isl_format_supports_sampling(&device->info,
++                                   ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16);
++   if (!device->has_astc_ldr && device->drirc.features.require_astc)
++      device->emu_astc_ldr = true;
++   device->brw_disable_subgroup_size_control =
++      !intel_use_jay_for_stage(&devinfo, MESA_SHADER_COMPUTE) &&
++      device->drirc.debug.disable_subgroup_size_control;
++
++   result = anv_physical_device_init_heaps(device, device->local_fd);
++   if (result != VK_SUCCESS)
++      goto fail_drirc;
++
++   device->sync_renkuos_timeline_type =
++      vk_sync_timeline_get_type(anv_renkuos_timeline_point_sync_type());
++   device->sync_types[0] = anv_renkuos_host_sync_type();
++   device->sync_types[1] = &device->sync_renkuos_timeline_type.sync;
++   device->sync_types[2] = NULL;
++   device->vk.supported_sync_types = device->sync_types;
++   device->vk.pipeline_cache_import_ops = anv_cache_import_ops;
++
++   device->has_reg_timestamp = false;
++   device->uses_relocs = false;
++   device->sparse_type = ANV_SPARSE_TYPE_NOT_SUPPORTED;
++   device->has_cooperative_matrix =
++      device->info.has_systolic || debug_get_bool_option("INTEL_LOWER_DPAS", false);
++   device->has_compression_control = device->info.ver < 20;
++   device->expose_compression_control =
++      device->drirc.features.compression_control_enabled &&
++      device->info.ver < 20;
++   device->indirect_descriptors =
++      !intel_has_extended_bindless(&device->info) ||
++      device->drirc.debug.force_indirect_descriptors;
++   device->uses_efficient_64bit = device->info.verx10 >= 350 &&
++      device->drirc.debug.enable_efficient_64bit;
++   device->alloc_aux_tt_mem = device->info.has_aux_map &&
++                              device->info.verx10 >= 125;
++   device->rt_change_needs_flush = true;
++   device->always_flush_cache = INTEL_DEBUG(DEBUG_STALL) ||
++                                device->drirc.debug.always_flush_cache;
++   device->has_scratch_page = true;
++   device->can_get_vm_faults = false;
++   device->info.no_jay = device->drirc.perf.disable_jay;
++
++   device->compiler = brw_compiler_create(NULL, &device->info);
++   if (device->compiler == NULL) {
++      result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto fail_drirc;
++   }
++   anv_apply_renkuos_compiler_overrides(device->compiler, &device->info);
++   device->compiler->shader_debug_log = compiler_debug_log;
++   device->compiler->spilling_rate = device->drirc.debug.shader_spilling_rate;
++   device->compiler->limit_trig_input_range =
++      device->drirc.debug.limit_trig_input_range;
++
++   isl_device_init(&device->isl_dev, &device->info);
++   device->isl_dev.buffer_length_in_aux_addr =
++      !intel_needs_workaround(device->isl_dev.info, 14019708328);
++   device->isl_dev.sampler_route_to_lsc = device->drirc.debug.sampler_route_to_lsc;
++   device->isl_dev.l1_storage_wt = device->drirc.debug.storage_l1_wt;
++   device->isl_dev.requires_padding = false;
++
++   result = anv_physical_device_init_uuids(device);
++   if (result != VK_SUCCESS)
++      goto fail_compiler;
++
++   os_get_page_size(&device->page_size);
++   anv_physical_device_init_va_ranges(device);
++   anv_physical_device_init_disk_cache(device);
++   device->engine_info = NULL;
++   anv_physical_device_init_queue_families(device);
++   device->perf = NULL;
++   device->n_perf_query_commands = 0;
++   device->has_master = false;
++   device->has_local = false;
++   device->master_major = device->master_minor = 0;
++   device->local_major = device->local_minor = 0;
++   device->has_small_bar = false;
++
++   get_device_extensions(device, &device->vk.supported_extensions);
++   get_features(device, &device->vk.supported_features);
++   get_properties(device, &device->vk.properties);
++   device->memory.heaps_budget = get_physical_device_budget(0, 0);
++
++   result = anv_init_wsi(device);
++   if (result != VK_SUCCESS)
++      goto fail_disk_cache;
++
++   anv_measure_device_init(device);
++   anv_genX(&device->info, init_physical_device_state)(device);
++   anv_genX(&device->info, init_instructions)(device);
++
++   *out = &device->vk;
++   return VK_SUCCESS;
++
++fail_disk_cache:
++   release_physical_device_budget(device->memory.heaps_budget);
++   anv_physical_device_free_disk_cache(device);
++fail_compiler:
++   ralloc_free(device->compiler);
++fail_drirc:
++   anv_physical_device_finish_drirc(device);
++fail_base:
++   vk_physical_device_finish(&device->vk);
++   if (device->local_fd >= 0)
++      close(device->local_fd);
++fail_alloc:
++   vk_free(&instance->vk.alloc, device);
++fail_fd:
++   if (device_fd >= 0)
++      close(device_fd);
++   return result;
++}
++#endif
++
+@@ -3397 +3617,2 @@
+-   intel_virtio_unref_fd(device->local_fd);
++   if (device->info.kmd_type != INTEL_KMD_TYPE_RENKUOS)
++      intel_virtio_unref_fd(device->local_fd);
+diff --git a/src/intel/vulkan/anv_device.c b/src/intel/vulkan/anv_device.c
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -1920,0 +1921,5 @@
++      if (device->info->kmd_type == INTEL_KMD_TYPE_RENKUOS) {
++         result = vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto fail;
++      }
++
+@@ -2080,0 +2086,3 @@
++   if (dev->info->kmd_type == INTEL_KMD_TYPE_RENKUOS)
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
+@@ -2093,0 +2102,3 @@
++
++   if (device->info->kmd_type == INTEL_KMD_TYPE_RENKUOS)
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+diff --git a/src/intel/vulkan/anv_gem.c b/src/intel/vulkan/anv_gem.c
+--- a/src/intel/vulkan/anv_gem.c
++++ b/src/intel/vulkan/anv_gem.c
+@@ -41,0 +42 @@
++#ifndef ANV_USE_RENKUOS_DISCOVERY
+@@ -43,0 +45 @@
++#endif
+@@ -44,0 +47,2 @@
++      return -1;
++   case INTEL_KMD_TYPE_RENKUOS:
+@@ -56,0 +61 @@
++#ifndef ANV_USE_RENKUOS_DISCOVERY
+@@ -58,0 +64 @@
++#endif
+@@ -60,0 +67,2 @@
++   case INTEL_KMD_TYPE_RENKUOS:
++      return -1;
+@@ -102,0 +111 @@
++#ifndef ANV_USE_RENKUOS_DISCOVERY
+@@ -106,0 +116 @@
++#endif
+@@ -109,0 +120,2 @@
++   case INTEL_KMD_TYPE_RENKUOS:
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);

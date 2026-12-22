@@ -1,0 +1,165 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+	echo "Usage: $0 <vulkan-loader-source-repo> <vulkan-headers-cmake-dir>" >&2
+	exit 2
+fi
+
+repository_root=$(cd "$(dirname "$0")/../.." && pwd -P)
+source_repository=$1
+vulkan_headers_dir=$2
+temporary_dir=$(mktemp -d)
+toolchain_link="$repository_root/generated/.vulkan-loader-toolchain-link.$$"
+output_library="$repository_root/generated/.vulkan-loader-toolchain-output.$$.so"
+symlink_output_library="$repository_root/generated/.vulkan-loader-toolchain-symlink-output.$$.so"
+trap 'rm -f "$toolchain_link" "$output_library" "$symlink_output_library"; rm -rf "$temporary_dir"' EXIT
+
+mkdir -p "$temporary_dir/bin"
+cat > "$temporary_dir/bin/cmake" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+
+if [ "${1:-}" = "-S" ]; then
+	source_directory=$2
+	build_directory=
+	toolchain_file=
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		-B)
+			build_directory=$2
+			shift 2
+			;;
+		-DCMAKE_TOOLCHAIN_FILE=*)
+			toolchain_file=${1#*=}
+			shift
+			;;
+		*)
+			shift
+			;;
+		esac
+	done
+	if ! grep -Fq 'Haiku build: native window-system integration is not configured' \
+		"$source_directory/CMakeLists.txt"; then
+		echo "Vulkan loader Haiku platform patch was not applied to $source_directory" >&2
+		exit 1
+	fi
+	if ! grep -Fq 'defined(__OpenBSD__) || defined(__HAIKU__)' \
+		"$source_directory/loader/loader_environment.c"; then
+		echo "Vulkan loader Haiku identity-check patch was not applied" >&2
+		exit 1
+	fi
+	case "$toolchain_file" in
+		/*) ;;
+		*)
+			echo "CMake received a relative toolchain file: $toolchain_file" >&2
+			exit 1
+			;;
+	esac
+	if [ -n "${EXPECTED_TOOLCHAIN_FILE:-}" ] \
+		&& [ "$toolchain_file" != "$EXPECTED_TOOLCHAIN_FILE" ]; then
+		echo "CMake received $toolchain_file; expected $EXPECTED_TOOLCHAIN_FILE" >&2
+		exit 1
+	fi
+	test -f "$toolchain_file"
+	mkdir -p "$build_directory"
+	: > "$build_directory/configured"
+	 exit 0
+fi
+
+if [ "${1:-}" = "--build" ]; then
+	build_directory=$2
+	mkdir -p "$build_directory/loader"
+	printf 'test loader artifact\n' > \
+		"$build_directory/loader/libvulkan.so.1.4.363"
+	exit 0
+fi
+
+echo "Unexpected CMake invocation: $*" >&2
+exit 2
+EOF
+cat > "$temporary_dir/bin/ninja" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "$temporary_dir/bin/patch" <<'EOF'
+#!/bin/sh
+echo "GNU patch must not be used for the pinned Vulkan loader patch." >&2
+exit 97
+EOF
+cat > "$temporary_dir/bin/readelf" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+
+case "${TEST_READELF_STACK:-RW}" in
+RW)
+	printf 'GNU_STACK 0x000000 0x000000 0x000000 0x000000 0x000000 RW 0x10\n'
+	;;
+RWE)
+	printf 'GNU_STACK 0x000000 0x000000 0x000000 0x000000 0x000000 RWE 0x10\n'
+	;;
+MISSING)
+	printf 'Program Headers:\n'
+	;;
+*)
+	echo "Unexpected TEST_READELF_STACK value: $TEST_READELF_STACK" >&2
+	exit 2
+	;;
+esac
+EOF
+chmod +x "$temporary_dir/bin/cmake" "$temporary_dir/bin/ninja" \
+	"$temporary_dir/bin/patch" \
+	"$temporary_dir/bin/readelf"
+
+# Jam runs this action from generated/, where its project-relative default
+# toolchain path is ../3rdparty/vulkan-loader/toolchain-haiku-x86_64.cmake.
+cd "$repository_root/generated"
+
+PATH="$temporary_dir/bin:$PATH" \
+READELF="$temporary_dir/bin/readelf" \
+	"$repository_root/3rdparty/vulkan-loader/build-haiku-loader" \
+	"$source_repository" \
+	"$temporary_dir/bin/cmake" \
+	"$temporary_dir/bin/ninja" \
+	../3rdparty/vulkan-loader/toolchain-haiku-x86_64.cmake \
+	"$vulkan_headers_dir" \
+	"$output_library"
+
+test "$(cat "$output_library")" = 'test loader artifact'
+
+if TEST_READELF_STACK=RWE \
+	"$repository_root/build/scripts/test_vulkan_loader_execstack" \
+	"$temporary_dir/bin/readelf" "$output_library"; then
+	echo "The executable GNU_STACK regression was accepted." >&2
+	exit 1
+fi
+if TEST_READELF_STACK=MISSING \
+	"$repository_root/build/scripts/test_vulkan_loader_execstack" \
+	"$temporary_dir/bin/readelf" "$output_library"; then
+	echo "The missing GNU_STACK regression was accepted." >&2
+	exit 1
+fi
+
+# A user-provided toolchain path can traverse a symlinked directory. Preserve
+# that logical path so CMake evaluates the toolchain's relative includes from
+# the directory the caller selected.
+mkdir -p "$temporary_dir/toolchain-target"
+ln -s "$repository_root/3rdparty/vulkan-loader/toolchain-haiku-x86_64.cmake" \
+	"$temporary_dir/toolchain-target/toolchain.cmake"
+ln -s "$temporary_dir/toolchain-target" "$toolchain_link"
+expected_toolchain_file="$PWD/$(basename "$toolchain_link")/toolchain.cmake"
+EXPECTED_TOOLCHAIN_FILE="$expected_toolchain_file" \
+PATH="$temporary_dir/bin:$PATH" \
+READELF="$temporary_dir/bin/readelf" \
+	"$repository_root/3rdparty/vulkan-loader/build-haiku-loader" \
+	"$source_repository" \
+	"$temporary_dir/bin/cmake" \
+	"$temporary_dir/bin/ninja" \
+	"$(basename "$toolchain_link")/toolchain.cmake" \
+	"$vulkan_headers_dir" \
+	"$symlink_output_library"
+test "$(cat "$symlink_output_library")" = 'test loader artifact'
+
+echo "Vulkan loader toolchain path regression passed."

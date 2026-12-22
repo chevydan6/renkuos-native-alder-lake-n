@@ -1,0 +1,36 @@
+--- a/src/vulkan/wsi/renku_resize_policy.h
++++ b/src/vulkan/wsi/renku_resize_policy.h
+@@ -5,10 +5,12 @@
+ 
+-/* Match GFX120 Y64K RGBA8 tile dimensions. The provisional WSI profile
+- * exposes only 128- and 256-pixel axes while the owner path is qualified.
+- * Scaling at the presenter covers view dimensions between tile boundaries.
+- */
++/* Keep the initial small-view scaling policy. Larger native windows
++ * use their drawable dimensions up to the private owner's storage bounds.
++ * A landscape view can have a height below 256, so choose both axes
++ * from the same resize event. */
+ static inline uint32_t
+-renku_render_axis(uint32_t view_axis)
++renku_render_axis(uint32_t view_axis, uint32_t limit, int small_view)
+ {
+-   return view_axis < 256u ? 128u : 256u;
++   if (small_view)
++      return view_axis < 256u ? 128u : 256u;
++   return view_axis < 128u ? 128u : view_axis > limit ? limit : view_axis;
+ }
+--- a/src/vulkan/wsi/wsi_common_renkuos.c
++++ b/src/vulkan/wsi/wsi_common_renkuos.c
+@@ -313,3 +313,7 @@
+          surface->view_height = height;
+-         surface->extent = (VkExtent2D) { renku_render_axis(width), renku_render_axis(height) };
++         const bool small_view = width <= 256 && height <= 256;
++         surface->extent = (VkExtent2D) {
++            renku_render_axis(width, 1920u, small_view),
++            renku_render_axis(height, 1080u, small_view),
++         };
+       }
+@@ -911,2 +915,3 @@
+    if (chain->log) {
++      fprintf(stderr, "RENKUOS_ANV_PATCH_0084_BOUNDED_FRAME_EXTENTS\n");
+       fprintf(stderr, "RENKUOS_ANV_PATCH_0071_PRESENT_TIMING\n");

@@ -1,0 +1,98 @@
+--- a/src/intel/mda/tar.c
++++ b/src/intel/mda/tar.c
+@@ -10,0 +11,6 @@
++
++const char *
++tar_writer_renkuos_patch_marker(void)
++{
++   return "RENKUOS_ANV_PATCH_0065_MDA_WRITE_ERRORS";
++}
+@@ -122,19 +122,27 @@
+ archive_write_padding(FILE *archive, unsigned contents_size)
+ {
+    const unsigned padding_size = archive_calculate_padding(contents_size);
++   if (padding_size == 0)
++      return true;
++
+    return fwrite(archive_empty_records, padding_size, 1, archive) == 1;
+ }
+ 
+-static void
++static bool
+ archive_prewrite_end_of_archive(FILE *archive)
+ {
+    /* Two empty records mark the proper end of the file, so always
+     * keep them but reposition the cursor so next write overwrites
+-    * them.
++    * them. Do not report success if any archive-finalization operation
++    * failed; callers convert this into a sticky tar_writer error.
+     */
+-   fwrite(&archive_empty_records, RECORD_SIZE * 2, 1, archive);
+-   fflush(archive);
+-   fseek(archive, -RECORD_SIZE * 2, SEEK_END);
++   if (fwrite(&archive_empty_records, RECORD_SIZE * 2, 1, archive) != 1)
++      return false;
++   if (fflush(archive) != 0)
++      return false;
++   if (fseek(archive, -RECORD_SIZE * 2, SEEK_END) != 0)
++      return false;
++   return true;
+ }
+ 
+ static bool
+@@ -152,10 +160,13 @@
+    if (fwrite(contents, contents_size, 1, archive) != 1)
+       return false;
+ 
+-   archive_write_padding(archive, contents_size);
+-   archive_prewrite_end_of_archive(archive);
++   if (!archive_write_padding(archive, contents_size))
++      return false;
++   if (!archive_prewrite_end_of_archive(archive))
++      return false;
+ 
+-   fflush(archive);
++   if (fflush(archive) != 0)
++      return false;
+ 
+    return ferror(archive) == 0;
+ }
+@@ -208,18 +219,20 @@
+    assert((tw->header_pos + RECORD_SIZE) <= end_pos);
+    const unsigned size = end_pos - tw->header_pos - RECORD_SIZE;
+ 
+-   archive_write_padding(tw->file, size);
++   if (!archive_write_padding(tw->file, size))
++      goto fail;
+ 
+    archive_update_size(tw->header, size);
+ 
+-   if (fseek(tw->file, tw->header_pos, SEEK_SET) == -1)
++   if (fseek(tw->file, tw->header_pos, SEEK_SET) != 0)
+       goto fail;
+    if (fwrite(tw->header, RECORD_SIZE, 1, tw->file) != 1)
+       goto fail;
+-   if (fseek(tw->file, 0, SEEK_END) == -1)
++   if (fseek(tw->file, 0, SEEK_END) != 0)
+       goto fail;
+ 
+-   archive_prewrite_end_of_archive(tw->file);
++   if (!archive_prewrite_end_of_archive(tw->file))
++      goto fail;
+ 
+    if (fflush(tw->file) != 0)
+       goto fail;
+--- a/src/intel/mda/tar.h
++++ b/src/intel/mda/tar.h
+@@ -40,0 +41,1 @@
++const char *tar_writer_renkuos_patch_marker(void);
+--- a/src/intel/mda/debug_archiver.c
++++ b/src/intel/mda/debug_archiver.c
+@@ -197,5 +197,6 @@ debug_archiver_try_write_file(debug_archiver *da,
+                                const void *data, unsigned size)
+ {
+-   if (!da || !da->f || !da->tw || da->tw->error ||
++   if (!tar_writer_renkuos_patch_marker() ||
++       !da || !da->f || !da->tw || da->tw->error ||
+        da->tw->header_pos != -1 || !data || size == 0)
+       return false;

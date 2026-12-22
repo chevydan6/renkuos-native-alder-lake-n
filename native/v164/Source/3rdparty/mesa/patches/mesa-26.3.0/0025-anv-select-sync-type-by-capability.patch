@@ -1,0 +1,115 @@
+From: RenkuOS native Vulkan work
+Subject: anv: select RenkuOS sync types by capability
+
+Select the native timeline type for TRTT and sparse fallback waits, and the direct binary type for internal async submit signals. This avoids passing the zero-initialized DRM syncobj type on RenkuOS. Keep missing sync capabilities fail-closed.
+
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -1767,6 +1767,21 @@
+     VkResult                                    drirc_status;
+ };
+ 
++static inline const struct vk_sync_type *
++anv_find_sync_type(const struct vk_sync_type *const *sync_types,
++                   enum vk_sync_features required_features)
++{
++   if (sync_types == NULL)
++      return NULL;
++
++   for (uint32_t i = 0; sync_types[i] != NULL; i++) {
++      if ((sync_types[i]->features & required_features) == required_features)
++         return sync_types[i];
++   }
++
++   return NULL;
++}
++
+ static inline const struct anv_va_range *
+ anv_physical_device_get_bindless_surface_state_pool_va(const struct anv_physical_device *pdevice)
+ {
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -272,9 +272,15 @@
+ 
+    struct anv_trtt *trtt = &device->trtt;
+ 
++   const struct vk_sync_type *timeline_type =
++      anv_find_sync_type(device->physical->sync_types,
++                         VK_SYNC_FEATURE_TIMELINE);
++   if (timeline_type == NULL)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
+    VkResult result =
+       vk_sync_create(&device->vk,
+-                     &device->physical->sync_syncobj_type,
++                     timeline_type,
+                      VK_SYNC_IS_TIMELINE,
+                      0 /* initial_value */,
+                      &trtt->timeline);
+--- a/src/intel/vulkan/anv_sparse.c
++++ b/src/intel/vulkan/anv_sparse.c
+@@ -924,8 +924,14 @@
+          return vk_queue_set_lost(&queue->vk, "vk_sync_wait_many failed");
+ 
+       struct vk_sync *sync;
++      const struct vk_sync_type *timeline_type =
++         anv_find_sync_type(device->physical->sync_types,
++                            VK_SYNC_FEATURE_TIMELINE);
++      if (timeline_type == NULL)
++         return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
++
+       result = vk_sync_create(&device->vk,
+-                              &device->physical->sync_syncobj_type,
++                              timeline_type,
+                               VK_SYNC_IS_TIMELINE, 0 /* initial_value */,
+                               &sync);
+       if (result != VK_SUCCESS)
+--- a/src/intel/vulkan/anv_batch_chain.c
++++ b/src/intel/vulkan/anv_batch_chain.c
+@@ -1768,8 +1768,17 @@
+    submit->batch_bos = UTIL_DYNARRAY_INIT;
+ 
+    if (create_signal_sync) {
++      const struct vk_sync_type *binary_type =
++         anv_find_sync_type(device->physical->sync_types,
++                            VK_SYNC_FEATURE_BINARY);
++      if (binary_type == NULL) {
++         anv_reloc_list_finish(&submit->relocs);
++         util_dynarray_fini(&submit->batch_bos);
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++      }
++
+       result = vk_sync_create(&device->vk,
+-                              &device->physical->sync_syncobj_type,
++                              binary_type,
+                               0, 0, &submit->signal.sync);
+       if (result != VK_SUCCESS) {
+          anv_reloc_list_finish(&submit->relocs);
+--- a/src/intel/vulkan/tests/anv_renkuos_backend_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+@@ -41,6 +41,25 @@
+    ASSERT(anv_renkuos_backend_operation_mask() ==
+           (ANV_RENKUOS_BACKEND_OBJECTS | ANV_RENKUOS_BACKEND_VM));
+ 
++   struct vk_sync_type binary_type = {
++      .features = VK_SYNC_FEATURE_BINARY | VK_SYNC_FEATURE_CPU_WAIT |
++                  VK_SYNC_FEATURE_CPU_RESET | VK_SYNC_FEATURE_CPU_SIGNAL,
++   };
++   struct vk_sync_type timeline_type = {
++      .features = VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_CPU_WAIT |
++                  VK_SYNC_FEATURE_CPU_SIGNAL,
++   };
++   const struct vk_sync_type *sync_types[] = {
++      &binary_type, &timeline_type, NULL,
++   };
++   ASSERT(anv_find_sync_type(sync_types, VK_SYNC_FEATURE_BINARY) ==
++          &binary_type);
++   ASSERT(anv_find_sync_type(sync_types, VK_SYNC_FEATURE_TIMELINE) ==
++          &timeline_type);
++   ASSERT(anv_find_sync_type(sync_types, VK_SYNC_FEATURE_TIMELINE |
++                             VK_SYNC_FEATURE_CPU_SIGNAL) == &timeline_type);
++   ASSERT(anv_find_sync_type(sync_types, VK_SYNC_FEATURE_WAIT_ANY) == NULL);
++
+    const enum anv_bo_alloc_flags shader_heap_flags =
+       ANV_BO_ALLOC_FIXED_ADDRESS |
+       ANV_BO_ALLOC_MAPPED |

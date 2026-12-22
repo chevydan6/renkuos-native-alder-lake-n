@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -634,7 +634,26 @@
+       struct anv_cmd_buffer *cmd_buffer = cmd_buffers[0];
+       if (cmd_buffer->queue_family == NULL ||
+-          cmd_buffer->queue_family->engine_class != INTEL_ENGINE_CLASS_RENDER ||
+-          !list_is_singular(&cmd_buffer->batch_bos) ||
+-          cmd_buffer->batch.start == NULL || cmd_buffer->batch.next == NULL ||
++          cmd_buffer->queue_family->engine_class != INTEL_ENGINE_CLASS_RENDER)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++
++      if (!list_is_singular(&cmd_buffer->batch_bos)) {
++         /* Record the backend decision before the common Vulkan queue
++          * converts a failed submission into device loss. The ANV byte
++          * counter includes secondary work and is not an ioctl length.
++          */
++         if (debug_get_bool_option("RENKUOS_ANV_TRACE", false)) {
++            fprintf(stderr, "RenkuOS ANV reject reason=batch_count"
++                            " queue=%" PRIu64 " batch_bos=%u"
++                            " anv_total_batch_size=%" PRIu32 " result=%d"
++                            " RENKUOS_ANV_PATCH_0073_BATCH_COUNT\n",
++                    (uint64_t)queue->renkuos_queue_handle,
++                    list_length(&cmd_buffer->batch_bos),
++                    cmd_buffer->total_batch_size,
++                    (int)VK_ERROR_FEATURE_NOT_PRESENT);
++         }
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++      }
++
++      if (cmd_buffer->batch.start == NULL || cmd_buffer->batch.next == NULL ||
+           cmd_buffer->batch.start_addr.offset < 0 ||
+           cmd_buffer->batch.start_addr.bo == NULL ||

@@ -1,0 +1,11 @@
+--- a/src/intel/vulkan/tests/anv_renkuos_discovery_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_discovery_test.c
+@@ -8,6 +8,8 @@
+ #include <string.h>
+ 
+ #define CHECK(condition) do { if (!(condition)) abort(); } while (0)
++
++void anv_renkuos_discovery_test(void);
+ 
+ void
+ anv_renkuos_discovery_test(void)

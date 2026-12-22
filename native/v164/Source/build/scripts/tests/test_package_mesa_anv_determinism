@@ -1,0 +1,36 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+usage() {
+	echo "Usage: $0 <libvulkan_intel.so> <package-tool>" >&2
+	exit 2
+}
+
+[[ $# -eq 2 ]] || usage
+
+library=$(realpath "$1")
+package_tool=$(realpath "$2")
+script=$(cd "$(dirname "$0")/.." && pwd)/package_mesa_anv_from_library
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/mesa-anv-determinism.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+SOURCE_DATE_EPOCH=1700000000 "$script" "$library" \
+	"$tmp/first.hpkg" "$package_tool" >/dev/null
+SOURCE_DATE_EPOCH=1700000000 "$script" "$library" \
+	"$tmp/second.hpkg" "$package_tool" >/dev/null
+
+cmp "$tmp/first.hpkg" "$tmp/second.hpkg"
+cmp "$tmp/first.hpkg.build-note.json" "$tmp/second.hpkg.build-note.json"
+TZ=UTC "$package_tool" list "$tmp/first.hpkg" > "$tmp/first.list"
+TZ=UTC "$package_tool" list "$tmp/second.hpkg" > "$tmp/second.list"
+cmp "$tmp/first.list" "$tmp/second.list"
+grep -Fq '2023-11-14 22:13:20' "$tmp/first.list"
+
+"$package_tool" dump "$tmp/first.hpkg" > "$tmp/first.dump"
+grep -Fq 'file:atime: 1700000000' "$tmp/first.dump"
+grep -Fq 'file:mtime: 1700000000' "$tmp/first.dump"
+grep -Fq 'file:crtime: 1700000000' "$tmp/first.dump"
+
+echo "Mesa ANV package bytes and listings are deterministic"

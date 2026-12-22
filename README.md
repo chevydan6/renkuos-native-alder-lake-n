@@ -4,6 +4,8 @@ This project develops a native graphics driver and graphics stack for RenkuOS on
 
 ## Current status
 
+**[V164 native driver and Mesa ANV source](native/v164/)** includes the current N100 graphics overlay, checksums, build instructions and test scope. The previous hardware milestones are documented separately from this host-tested build.
+
 Physical N100 tests have demonstrated native GPU buffer copies and shader rendering. The experimental Vulkan implementation supports a limited set of workloads; recorded tests include image uploads, rendering and readback. This is research software, not a complete or production-ready GPU driver or Vulkan implementation.
 
 - [Native GPU handoff](NATIVE_GPU_HANDOFF.md)

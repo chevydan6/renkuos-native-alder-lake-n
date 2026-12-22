@@ -1,0 +1,10 @@
+--- a/src/intel/vulkan/anv_gem_stubs.c
++++ b/src/intel/vulkan/anv_gem_stubs.c
+@@ -22,7 +22,6 @@
+  */
+ 
+ #include <sys/mman.h>
+-#include <sys/syscall.h>
+ 
+ #include "util/anon_file.h"
+ #include "anv_private.h"

@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src add-ons kernel bus_managers intel_memory_owner ;
+UsePrivateHeaders [ FDirName graphics intel_extreme ] ;
+UsePrivateHeaders graphics ;
+UsePrivateKernelHeaders ;
+SubDirHdrs $(SUBDIR) ;
+KernelAddon intel_memory_owner : IntelMemoryOwner.cpp native_page_bridge.cpp ;

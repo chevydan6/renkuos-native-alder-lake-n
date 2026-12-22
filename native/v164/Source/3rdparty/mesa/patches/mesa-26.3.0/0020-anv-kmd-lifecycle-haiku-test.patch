@@ -1,0 +1,20 @@
+--- a/src/intel/vulkan/tests/anv_kmd_backend_lifecycle_test.c
++++ b/src/intel/vulkan/tests/anv_kmd_backend_lifecycle_test.c
+@@ -10,6 +10,17 @@
+ 
+ void anv_kmd_backend_lifecycle_test(void)
+ {
++#if defined(ANV_USE_RENKUOS_DISCOVERY)
++   const struct anv_kmd_backend *renkuos =
++      anv_kmd_backend_get(INTEL_KMD_TYPE_RENKUOS);
++   ASSERT(anv_kmd_backend_get(INTEL_KMD_TYPE_I915) == NULL);
++   ASSERT(anv_kmd_backend_get(INTEL_KMD_TYPE_XE) == NULL);
++   ASSERT(renkuos != NULL);
++   ASSERT(!anv_kmd_backend_is_complete(renkuos));
++   ASSERT(!anv_kmd_backend_is_complete(NULL));
++   return;
++#endif
++
+    const struct anv_kmd_backend *i915 =
+       anv_kmd_backend_get(INTEL_KMD_TYPE_I915);
+    const struct anv_kmd_backend *xe =

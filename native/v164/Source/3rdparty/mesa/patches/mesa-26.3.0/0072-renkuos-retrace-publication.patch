@@ -1,0 +1,620 @@
+# SPDX-License-Identifier: MIT
+--- /dev/null
++++ b/src/vulkan/wsi/renku_retrace_phase.h
+@@ -0,0 +1,318 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <OS.h>
++#include <Screen.h>
++#include <atomic>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++// Private trial for the measured, fixed linear RGB32 clone. The worker owns
++// no window, looper, GPU resources or image bytes. Only one tick is retained.
++struct renku_phase_slot {
++	unsigned long long seq, skipped;
++	bigtime_t tick, target, entry, wake, publish;
++	unsigned delay, w, h;
++	int x, y;
++};
++
++static bool
++renku_phase_region(BScreen& screen, const BRect& rect, unsigned width,
++	unsigned height, renku_phase_slot& slot)
++{
++	display_mode mode = {};
++	if (!screen.IsValid() || screen.ID().id != B_MAIN_SCREEN_ID.id
++		|| screen.Frame() != BRect(0, 0, 1919, 1079) || screen.GetMode(&mode) != B_OK)
++		return false;
++	const display_timing& t = mode.timing;
++	if (mode.space != B_RGB32 || mode.virtual_width != 1920 || mode.virtual_height != 1080
++		|| mode.h_display_start || mode.v_display_start || (t.flags & B_TIMING_INTERLACED)
++		|| t.pixel_clock != 138780 || t.h_display != 1920 || t.h_sync_start != 1968
++		|| t.h_sync_end != 2000 || t.h_total != 2080 || t.v_display != 1080
++		|| t.v_sync_start != 1083 || t.v_sync_end != 1088 || t.v_total != 1112)
++		return false;
++
++	// Only unscaled clients within the measured 256x256 workload envelope.
++	// Bound before casting, including NaNs. This never limits ordinary WSI.
++	if (!width || width > 256 || !height || height > 256
++		|| !(rect.left >= 0 && rect.top >= 0 && rect.right < t.h_display
++			&& rect.bottom < t.v_display && rect.left <= rect.right && rect.top <= rect.bottom))
++		return false;
++	slot.x = (int)rect.left;
++	slot.y = (int)rect.top;
++	slot.w = width;
++	slot.h = height;
++	if (rect != BRect(slot.x, slot.y, slot.x + width - 1, slot.y + height - 1))
++		return false;
++
++	// Wait through blanking and the entire destination, plus 250 us guard,
++	// rounding up to 250 us. At y=100..355 the target is tick + 6250 us.
++	// BScreen reports the logical mode. Physical routing needs separate proof.
++	const uint64_t lines = t.v_total - t.v_display + slot.y + height;
++	const uint64_t scan = (lines * t.h_total * 1000 + t.pixel_clock - 1) / t.pixel_clock;
++	slot.delay = ((scan + 499) / 250) * 250;
++	return slot.delay <= 10000;
++}
++
++class renku_retrace_phase {
++public:
++	static bool Enabled()
++	{
++		const char* flag = getenv("RENKUOS_WSI_PHASE");
++		return flag && strcmp(flag, "1") == 0;
++	}
++
++	// Serialized by the existing surface presenter_lock, with no looper held.
++	status_t Wait(renku_phase_slot& slot, bigtime_t deadline, const char*& reason)
++	{
++		reason = "start_worker";
++		if (!started) {
++			++refs;
++			const int rc = pthread_create(&thread, nullptr, Run, this);
++			if (rc != 0) {
++				--refs;
++				return rc;
++			}
++			started = true;
++		}
++		reason = "tick_wait";
++		const timespec until = { (time_t)(deadline / 1000000),
++			(long)(deadline % 1000000) * 1000 };
++		pthread_mutex_lock(&mutex);
++		status_t result = B_OK;
++		for (;;) {
++			const bigtime_t now = system_time();
++			if (error != B_OK || now >= deadline) {
++				reason = error != B_OK ? workerReason : "deadline";
++				result = error != B_OK ? error : B_TIMED_OUT;
++				break;
++			}
++			if (ticks > considered) {
++				considered = ticks;
++				if (now <= latest + slot.delay) {
++					slot.seq = ticks;
++					slot.skipped = ticks - consumed - 1;
++					slot.tick = latest;
++					slot.target = latest + slot.delay;
++					slot.entry = now;
++					break;
++				}
++				++expired;
++			}
++			result = pthread_cond_clockwait(&changed, &mutex, CLOCK_MONOTONIC, &until);
++			if (result != B_OK)
++				break;
++		}
++		pthread_mutex_unlock(&mutex);
++		if (result != B_OK)
++			return result;
++		reason = "deadline";
++		if (slot.target > deadline)
++			return B_TIMED_OUT;
++		reason = "sleep";
++		while (system_time() < slot.target) {
++			result = snooze_until(slot.target, B_SYSTEM_TIMEBASE);
++			if (result != B_OK && result != B_INTERRUPTED)
++				return result;
++		}
++		slot.wake = system_time();
++		reason = "deadline";
++		return slot.wake <= deadline ? B_OK : B_TIMED_OUT;
++	}
++
++	enum Miss { None, LateWake, LateBitmap, Superseded };
++
++	static Miss Wake(const renku_phase_slot& slot)
++	{
++		return slot.wake > slot.target + kLate ? LateWake : None;
++	}
++
++	status_t Ready(renku_phase_slot& slot, bigtime_t deadline, Miss& miss,
++		const char*& reason)
++	{
++		pthread_mutex_lock(&mutex);
++		const status_t status = error;
++		const bool current = ticks == slot.seq;
++		if (status != B_OK)
++			reason = workerReason;
++		pthread_mutex_unlock(&mutex);
++		slot.publish = system_time();
++		if (status != B_OK)
++			return status;
++		if (slot.publish < slot.target || slot.publish > deadline) {
++			reason = slot.publish < slot.target ? "early" : "deadline";
++			return B_TIMED_OUT;
++		}
++		miss = !current ? Superseded : slot.publish > slot.target + kLate ? LateBitmap : None;
++		return B_OK;
++	}
++
++	bool Retry(const renku_phase_slot& slot, Miss miss, unsigned prior,
++		bigtime_t deadline)
++	{
++		// At most six opportunities in the original 100 ms budget at 60 Hz.
++		// considered already consumed this candidate. Only a later real
++		// generation can satisfy the next Wait, including after a stale copy.
++		if (prior >= 5 || system_time() >= deadline)
++			return false;
++		if (miss == LateWake)
++			++lateWake;
++		else if (miss == LateBitmap)
++			++lateBitmap;
++		else
++			++superseded;
++		lastRetryIndex = attempts - 1;
++		lastRetry = slot;
++		return true;
++	}
++
++	void Failed(const char* reason, status_t detail, const renku_phase_slot& slot,
++		bigtime_t deadline)
++	{
++		if (!failure) {
++			failure = reason;
++			failureDetail = detail;
++			failureIndex = attempts - 1;
++			failureSlot = slot;
++			failureTime = system_time();
++			failureDeadline = deadline;
++		}
++	}
++
++	void Published(const renku_phase_slot& slot)
++	{
++		// Count missed generations relative to the last actual publication.
++		consumed = slot.seq;
++		if (recorded < kLimit)
++			rows[recorded++] = slot;
++		if (slot.publish - slot.target > peakLate)
++			peakLate = slot.publish - slot.target;
++		++presented;
++	}
++
++	void Close()
++	{
++		pthread_mutex_lock(&mutex);
++		stop = true;
++		pthread_mutex_unlock(&mutex);
++		const int rc = started ? pthread_join(thread, nullptr) : 0;
++		pthread_mutex_lock(&mutex);
++		const int status = rc != 0 ? rc : error != B_OK ? error
++			: attempts != presented ? B_ERROR : B_OK;
++		const unsigned long long total = ticks;
++		if (status != B_OK && !failure) {
++			failure = rc != 0 ? "join" : workerReason;
++			failureDetail = status;
++			failureIndex = attempts;
++			failureTime = system_time();
++		}
++		pthread_mutex_unlock(&mutex);
++		if (attempts == 0) {
++			Release();
++			return;
++		}
++
++		fprintf(stderr, "RENKUOS_ANV_PATCH_0072_RETRACE_PUBLICATION\n");
++		for (unsigned i = 0; i < recorded; ++i) {
++			const renku_phase_slot& s = rows[i];
++			fprintf(stderr, "RENKU_WSI_PHASE i=%u seq=%llu tick_us=%lld target_us=%lld"
++				" delay_us=%u skipped=%llu x=%d y=%d w=%u h=%u entry_us=%lld"
++				" wake_us=%lld publish_us=%lld\n", i, s.seq, (long long)s.tick,
++				(long long)s.target, s.delay, s.skipped, s.x, s.y, s.w, s.h,
++				(long long)s.entry, (long long)s.wake, (long long)s.publish);
++		}
++		fprintf(stderr, "RENKU_WSI_PHASE_END started=%u joined=%u status=%d ticks=%llu"
++			" presented=%llu recorded=%u expired=%llu peak_late_us=%lld\n",
++			(unsigned)started, (unsigned)(started && rc == 0), status, total, presented,
++			recorded, expired, (long long)peakLate);
++		fprintf(stderr, "RENKU_RETRACE_RETRY retries=%llu wake_late=%llu publish_late=%llu"
++			" superseded=%llu last_i=%llu last_seq=%llu last_target_us=%lld last_observed_us=%lld\n",
++			lateWake + lateBitmap + superseded, lateWake, lateBitmap, superseded,
++			lastRetryIndex, lastRetry.seq, (long long)lastRetry.target,
++			(long long)(lastRetry.publish ? lastRetry.publish : lastRetry.wake));
++		if (failure) {
++			fprintf(stderr, "RENKU_RETRACE_FAILURE i=%llu reason=%s status=%d seq=%llu"
++				" tick_us=%lld target_us=%lld entry_us=%lld wake_us=%lld publish_us=%lld"
++				" observed_us=%lld deadline_us=%lld\n",
++				failureIndex, failure, (int)failureDetail, failureSlot.seq, (long long)failureSlot.tick,
++				(long long)failureSlot.target, (long long)failureSlot.entry, (long long)failureSlot.wake,
++				(long long)failureSlot.publish, (long long)failureTime, (long long)failureDeadline);
++		}
++		Release();
++	}
++
++	unsigned long long attempts = 0;
++
++private:
++	// Previous 256x256 publication through end took <=1625 us over the
++	// instrumented trials. Allow 2 ms for a late wake and prepared bitmap.
++	// Even the latest admitted start is at most 12 ms after a real 60 Hz tick.
++	static constexpr bigtime_t kLate = 2000;
++	static constexpr unsigned kLimit = 180;
++	renku_phase_slot rows[kLimit];
++	unsigned recorded = 0;
++	unsigned long long considered = 0, consumed = 0, expired = 0, presented = 0;
++	bigtime_t peakLate = 0;
++	unsigned long long lateWake = 0, lateBitmap = 0, superseded = 0, lastRetryIndex = 0;
++	renku_phase_slot lastRetry{}, failureSlot{};
++	const char* failure = nullptr;
++	status_t failureDetail = B_OK;
++	unsigned long long failureIndex = 0;
++	bigtime_t failureTime = 0, failureDeadline = 0;
++	pthread_t thread;
++	bool started = false;
++	std::atomic<unsigned> refs{1};
++
++	// Only these fields are shared between the producer and the caller.
++	pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++	pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
++	bool stop = false;
++	status_t error = B_OK;
++	const char* workerReason = "publication";
++	unsigned long long ticks = 0;
++	bigtime_t latest = 0;
++
++	void Release()
++	{
++		// Keep the worker storage alive even if join unexpectedly fails.
++		if (--refs == 0) {
++			pthread_cond_destroy(&changed);
++			pthread_mutex_destroy(&mutex);
++			delete this;
++		}
++	}
++
++	static void* Run(void* data)
++	{
++		auto* phase = static_cast<renku_retrace_phase*>(data);
++		phase->Observe();
++		phase->Release();
++		return nullptr;
++	}
++
++	void Observe()
++	{
++		BScreen screen(B_MAIN_SCREEN_ID);
++		pthread_mutex_lock(&mutex);
++		while (!stop && error == B_OK) {
++			pthread_mutex_unlock(&mutex);
++			const status_t status = screen.WaitForRetrace(40000);
++			const bigtime_t now = system_time();
++			pthread_mutex_lock(&mutex);
++			if (stop)
++				break;
++			if (status != B_OK || now <= latest) {
++				workerReason = status != B_OK ? "retrace" : "nonmonotonic";
++				error = status != B_OK ? status : B_ERROR;
++			} else {
++				latest = now;
++				++ticks;
++			}
++			pthread_cond_signal(&changed);
++		}
++		pthread_mutex_unlock(&mutex);
++	}
++};
+--- a/src/vulkan/wsi/presenter.cpp
++++ b/src/vulkan/wsi/presenter.cpp
+@@ -3,3 +3,4 @@
+ #include "rgba_copy.h"
+-
++#include "renku_retrace_phase.h"
++
+ #include <Bitmap.h>
+@@ -15,8 +16,9 @@
+ struct renku_presenter {
+-	renku_presenter(BView* view, BRect bounds)
+-		: target(view), bounds(bounds) {}
+-	BMessenger target;
+-	BRect bounds;
+-	uint32_t viewWidth = 0;
+-	uint32_t viewHeight = 0;
++	renku_presenter(BView* view, BRect bounds)
++		: target(view), bounds(bounds) {}
++	BMessenger target;
++	BRect bounds;
++	renku_retrace_phase* phase = nullptr;
++	uint32_t viewWidth = 0;
++	uint32_t viewHeight = 0;
+ };
+@@ -39,25 +41,32 @@
+ {
+-	if (result == nullptr)
+-		return RENKU_PRESENT_INVALID_IMAGE;
+-	*result = nullptr;
+-	if (!width || !height || width > 16384 || height > 16384)
+-		return RENKU_PRESENT_INVALID_IMAGE;
+-	BView* view = static_cast<BView*>(nativeView);
+-	if (!view || !view->Window() || !view->Window()->IsLocked())
+-		return RENKU_PRESENT_SURFACE_LOST;
+-	BRect bounds(0, 0, width - 1, height - 1);
+-	uint32_t viewWidth, viewHeight;
+-	if (!view_size(view, viewWidth, viewHeight))
+-		return RENKU_PRESENT_INVALID_IMAGE;
+-	renku_presenter* presenter = new(std::nothrow) renku_presenter(view, bounds);
+-	if (!presenter)
+-		return RENKU_PRESENT_NO_MEMORY;
+-	if (!presenter->target.IsValid()) {
+-		delete presenter;
+-		return RENKU_PRESENT_SURFACE_LOST;
+-	}
+-	presenter->viewWidth = viewWidth;
+-	presenter->viewHeight = viewHeight;
+-	*result = presenter;
+-	return RENKU_PRESENT_OK;
++	if (result == nullptr)
++		return RENKU_PRESENT_INVALID_IMAGE;
++	*result = nullptr;
++	if (!width || !height || width > 16384 || height > 16384)
++		return RENKU_PRESENT_INVALID_IMAGE;
++	BView* view = static_cast<BView*>(nativeView);
++	if (!view || !view->Window() || !view->Window()->IsLocked())
++		return RENKU_PRESENT_SURFACE_LOST;
++	BRect bounds(0, 0, width - 1, height - 1);
++	uint32_t viewWidth, viewHeight;
++	if (!view_size(view, viewWidth, viewHeight))
++		return RENKU_PRESENT_INVALID_IMAGE;
++	renku_presenter* presenter = new(std::nothrow) renku_presenter(view, bounds);
++	if (!presenter)
++		return RENKU_PRESENT_NO_MEMORY;
++	if (!presenter->target.IsValid()) {
++		delete presenter;
++		return RENKU_PRESENT_SURFACE_LOST;
++	}
++	if (renku_retrace_phase::Enabled()) {
++		presenter->phase = new(std::nothrow) renku_retrace_phase;
++		if (!presenter->phase) {
++			delete presenter;
++			return RENKU_PRESENT_NO_MEMORY;
++		}
++	}
++	presenter->viewWidth = viewWidth;
++	presenter->viewHeight = viewHeight;
++	*result = presenter;
++	return RENKU_PRESENT_OK;
+ }
+@@ -69,73 +78,139 @@
+ {
+-	if (!p || !pixels)
+-		return RENKU_PRESENT_INVALID_IMAGE;
+-	const BRect bounds = p->bounds;
+-	const size_t width = bounds.IntegerWidth() + 1;
+-	const size_t height = bounds.IntegerHeight() + 1;
+-	if (!present_rows_fit(width, height, stride, available))
+-		return RENKU_PRESENT_INVALID_IMAGE;
+-
+-	// Resolve the screen under the looper lock. Never wait for retrace with
+-	// the looper locked. The second lock revalidates the view after the wait.
+-	status_t lock = p->target.LockTargetWithTimeout(100000);
+-	if (lock != B_OK)
+-		return lock == B_TIMED_OUT || lock == B_WOULD_BLOCK
+-			? RENKU_PRESENT_BUSY : RENKU_PRESENT_SURFACE_LOST;
+-	BLooper* initialLooper = nullptr;
+-	BView* initialView = dynamic_cast<BView*>(p->target.Target(&initialLooper));
+-	if (!initialView || initialView->Looper() != initialLooper || !initialView->Window()) {
+-		if (initialLooper)
+-			initialLooper->Unlock();
+-		return RENKU_PRESENT_SURFACE_LOST;
+-	}
+-	BScreen screen(initialView->Window());
+-	initialLooper->Unlock();
+-	if (timing)
+-		timing->retrace_us = system_time();
+-	const status_t retrace = screen.WaitForRetrace(100000);
+-	if (timing)
+-		timing->retraced_us = system_time();
+-	if (retrace != B_OK)
+-		return RENKU_PRESENT_BUSY;
+-
+-	// app_server holds its own reference to the published view bitmap.
+-	// Construct a new bitmap so a redraw of a prior frame can't race a copy.
+-	BBitmap bitmap(bounds, B_RGB32);
+-	if (bitmap.InitCheck() != B_OK)
+-		return RENKU_PRESENT_NO_MEMORY;
+-	if (timing)
+-		timing->bitmap_us = system_time();
+-	lock = p->target.LockTargetWithTimeout(100000);
+-	if (lock != B_OK)
+-		return lock == B_TIMED_OUT || lock == B_WOULD_BLOCK
+-			? RENKU_PRESENT_BUSY : RENKU_PRESENT_SURFACE_LOST;
+-	BLooper* looper = nullptr;
+-	BView* view = dynamic_cast<BView*>(p->target.Target(&looper));
+-	renku_present_result status = RENKU_PRESENT_SURFACE_LOST;
+-	if (view && view->Looper() == looper && view->Window()) {
+-		status = RENKU_PRESENT_OUT_OF_DATE;
+-		uint32_t viewWidth, viewHeight;
+-		if (view_size(view, viewWidth, viewHeight)
+-			&& viewWidth == p->viewWidth && viewHeight == p->viewHeight) {
+-			const BRect destination = view->Bounds();
+-			if (timing)
+-				timing->copy_us = system_time();
+-			for (size_t y = 0; y < height; ++y) {
+-				const uint8_t* src = pixels + y * stride;
+-				uint8_t* dst = static_cast<uint8_t*>(bitmap.Bits())
+-					+ y * bitmap.BytesPerRow();
+-				copy_rgba_to_bgrx(dst, src, width);
+-			}
+-			if (timing)
+-				timing->copied_us = system_time();
+-			view->SetViewBitmap(&bitmap, bounds, destination, B_FOLLOW_LEFT_TOP, 0);
+-			view->DrawBitmap(&bitmap, bounds, destination);
+-			if (timing)
+-				timing->drawn_us = system_time();
+-			status = RENKU_PRESENT_OK;
+-		}
+-	}
+-	if (looper)
+-		looper->Unlock();
+-	return status;
++	if (!p)
++		return RENKU_PRESENT_INVALID_IMAGE;
++	renku_retrace_phase* phase = p->phase;
++	const bigtime_t deadline = phase ? system_time() + 100000 : 0;
++	renku_phase_slot slot = {};
++	if (phase)
++		++phase->attempts;
++	auto fail = [&](renku_present_result result, const char* reason, status_t detail) {
++		if (phase)
++			phase->Failed(reason, detail, slot, deadline);
++		return result;
++	};
++	auto lockTarget = [&]() -> status_t {
++		const bigtime_t remaining = phase ? deadline - system_time() : 100000;
++		return remaining > 0 ? p->target.LockTargetWithTimeout(remaining) : B_TIMED_OUT;
++	};
++	auto lockFailure = [&](status_t lock, const char* reason) {
++		return fail(lock == B_TIMED_OUT || lock == B_WOULD_BLOCK
++			? RENKU_PRESENT_BUSY : RENKU_PRESENT_SURFACE_LOST, reason, lock);
++	};
++
++	const BRect bounds = p->bounds;
++	const size_t width = bounds.IntegerWidth() + 1;
++	const size_t height = bounds.IntegerHeight() + 1;
++	if (!pixels || !present_rows_fit(width, height, stride, available))
++		return fail(RENKU_PRESENT_INVALID_IMAGE, "image", B_ERROR);
++
++	status_t lock = lockTarget();
++	if (lock != B_OK)
++		return lockFailure(lock, "initial_lock");
++	BLooper* initialLooper = nullptr;
++	BView* initialView = dynamic_cast<BView*>(p->target.Target(&initialLooper));
++	if (!initialView || initialView->Looper() != initialLooper || !initialView->Window()) {
++		if (initialLooper)
++			initialLooper->Unlock();
++		return fail(RENKU_PRESENT_SURFACE_LOST, "initial_view", B_ERROR);
++	}
++	BScreen screen(initialView->Window());
++	BRect region;
++	if (phase)
++		region = initialView->ConvertToScreen(initialView->Bounds());
++	initialLooper->Unlock();
++	if (phase && !renku_phase_region(screen, region, width, height, slot))
++		return fail(RENKU_PRESENT_OUT_OF_DATE, "initial_region", B_ERROR);
++
++	// The fence and mapped-memory checks were completed once by the caller.
++	// Keep the same source valid under presenter_lock. Only CPU preparation
++	// can repeat, always before SetViewBitmap. Never wait with a looper held.
++	// The reported wait spans retries. Later stamps describe the final slot.
++	const renku_phase_slot geometry = slot;
++	if (timing)
++		timing->retrace_us = system_time();
++	for (unsigned retry = 0; ; ++retry) {
++		slot = geometry;
++		if (retry && timing) {
++			timing->bitmap_us = timing->copy_us = 0;
++			timing->copied_us = timing->drawn_us = 0;
++		}
++		const char* reason = "retrace";
++		const status_t retrace = phase ? phase->Wait(slot, deadline, reason)
++			: screen.WaitForRetrace(100000);
++		if (timing)
++			timing->retraced_us = system_time();
++		if (retrace != B_OK)
++			return fail(RENKU_PRESENT_BUSY, reason, retrace);
++
++		if (phase && renku_retrace_phase::Wake(slot) != renku_retrace_phase::None) {
++			if (phase->Retry(slot, renku_retrace_phase::LateWake, retry, deadline))
++				continue;
++			return fail(RENKU_PRESENT_BUSY, "wake_late", B_TIMED_OUT);
++		}
++
++		// A prior app_server bitmap can still be referenced by redraws.
++		BBitmap bitmap(bounds, B_RGB32);
++		const status_t init = bitmap.InitCheck();
++		if (init != B_OK)
++			return fail(RENKU_PRESENT_NO_MEMORY, "bitmap", init);
++		if (timing)
++			timing->bitmap_us = system_time();
++		lock = lockTarget();
++		if (lock != B_OK)
++			return lockFailure(lock, "publish_lock");
++		BLooper* looper = nullptr;
++		BView* view = dynamic_cast<BView*>(p->target.Target(&looper));
++		if (!view || view->Looper() != looper || !view->Window()) {
++			if (looper)
++				looper->Unlock();
++			return fail(RENKU_PRESENT_SURFACE_LOST, "publish_view", B_ERROR);
++		}
++		uint32_t viewWidth, viewHeight;
++		if (!view_size(view, viewWidth, viewHeight)
++			|| viewWidth != p->viewWidth || viewHeight != p->viewHeight) {
++			looper->Unlock();
++			return fail(RENKU_PRESENT_OUT_OF_DATE, "view_size", B_ERROR);
++		}
++		const BRect destination = view->Bounds();
++		if (phase) {
++			BScreen current(view->Window());
++			renku_phase_slot check;
++			if (region != view->ConvertToScreen(destination)
++				|| !renku_phase_region(current, region, width, height, check)) {
++				looper->Unlock();
++				return fail(RENKU_PRESENT_OUT_OF_DATE, "publish_region", B_ERROR);
++			}
++		}
++		if (timing)
++			timing->copy_us = system_time();
++		for (size_t y = 0; y < height; ++y) {
++			const uint8_t* src = pixels + y * stride;
++			uint8_t* dst = static_cast<uint8_t*>(bitmap.Bits())
++				+ y * bitmap.BytesPerRow();
++			copy_rgba_to_bgrx(dst, src, width);
++		}
++		if (timing)
++			timing->copied_us = system_time();
++		if (phase) {
++			renku_retrace_phase::Miss miss = renku_retrace_phase::None;
++			const status_t ready = phase->Ready(slot, deadline, miss, reason);
++			if (ready != B_OK || miss != renku_retrace_phase::None) {
++				looper->Unlock();
++				if (ready != B_OK)
++					return fail(RENKU_PRESENT_BUSY, reason, ready);
++				if (phase->Retry(slot, miss, retry, deadline))
++					continue;
++				return fail(RENKU_PRESENT_BUSY, miss == renku_retrace_phase::Superseded
++					? "superseded" : "publish_late", B_TIMED_OUT);
++			}
++		}
++		view->SetViewBitmap(&bitmap, bounds, destination, B_FOLLOW_LEFT_TOP, 0);
++		view->DrawBitmap(&bitmap, bounds, destination);
++		if (timing)
++			timing->drawn_us = system_time();
++		if (phase)
++			phase->Published(slot);
++		looper->Unlock();
++		return RENKU_PRESENT_OK;
++	}
+ }
+@@ -154,3 +229,5 @@
+ {
+-	delete p;
++	if (p && p->phase)
++		p->phase->Close();
++	delete p;
+ }

@@ -1,0 +1,442 @@
+--- a/meson.options
++++ b/meson.options
+@@ -194,6 +194,21 @@
+   value : ['all'],
+   choices : ['all', '90', '110', '120', '125', '200', '300', '350'],
+   description : 'Intel Vulkan hardware generations to build. Defaults to all supported generations.',
++)
++
++option(
++  'intel-perf-metrics',
++  type : 'array',
++  value : ['all'],
++  choices : ['all', 'hsw', 'bdw', 'chv', 'sklgt2', 'sklgt3', 'sklgt4', 'kblgt2', 'kblgt3', 'cflgt2', 'cflgt3', 'bxt', 'glk', 'icl', 'ehl', 'tglgt1', 'tglgt2', 'rkl', 'dg1', 'adl', 'acmgt1', 'acmgt2', 'acmgt3', 'mtlgt2', 'mtlgt3', 'arlgt1', 'arlgt2', 'lnl', 'bmg', 'ptl'],
++  description : 'Intel performance-query metric sets to build. Defaults to all supported sets.',
++)
++
++option(
++  'intel-jay',
++  type : 'feature',
++  value : 'auto',
++  description : 'Build Intel JAY compiler support; auto follows selected Vulkan generations when Iris is disabled.',
+ )
+ 
+ option(
+--- a/src/intel/compiler/meson.build
++++ b/src/intel/compiler/meson.build
+@@ -56,7 +56,11 @@
+ 
+ subdir('gen')
+ subdir('brw')
+-subdir('jay')
++if with_intel_jay
++  subdir('jay')
++else
++  idep_intel_compiler_jay = declare_dependency()
++endif
+ 
+ if with_intel_elk
+   subdir('elk')
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -308,6 +308,10 @@
+    if (stage == MESA_SHADER_KERNEL)
+       stage = MESA_SHADER_COMPUTE;
+ 
++#ifdef INTEL_NO_JAY
++   (void)devinfo;
++   return false;
++#else
+    /* Jay is fully supported on Xe2 and Xe3 */
+    bool by_default = devinfo->ver == 20 || devinfo->ver == 30;
+ 
+@@ -321,6 +325,7 @@
+     */
+    return ((allowed && (use_jay & BITFIELD_BIT(stage))) ||
+            (by_default && !INTEL_DEBUG(DEBUG_NO_JAY) && !devinfo->no_jay));
++#endif
+ }
+ 
+ bool
+--- a/src/intel/dev/meson.build
++++ b/src/intel/dev/meson.build
+@@ -65,7 +65,7 @@
+   include_directories : [inc_include, inc_src, inc_intel, inc_intel_dev_virtio],
+   dependencies : [idep_nir, idep_nir_headers, dep_libdrm, idep_mesautil, idep_intel_dev_wa,
+                   idep_intel_dev_info_gen, idep_xmlconfig],
+-  c_args : [no_override_init_args, soong_compat_c_args],
++  c_args : [no_override_init_args, soong_compat_c_args] + intel_jay_args,
+   gnu_symbol_visibility : 'hidden',
+   link_with : [link_intel_dev_virtio],
+ )
+--- a/src/intel/meson.build
++++ b/src/intel/meson.build
+@@ -15,6 +15,22 @@
+   elif anv_gfx_versions.length() == 0
+     error('intel-vulkan-gfx must select at least one generation.')
+   endif
++endif
++
++intel_jay_option = get_option('intel-jay')
++if intel_jay_option.enabled()
++  with_intel_jay = true
++elif intel_jay_option.disabled()
++  with_intel_jay = false
++elif with_intel_vk and not with_gallium_iris
++  with_intel_jay = anv_gfx_versions.contains('200') or anv_gfx_versions.contains('300')
++else
++  with_intel_jay = true
++endif
++
++intel_jay_args = []
++if not with_intel_jay
++  intel_jay_args += ['-DINTEL_NO_JAY']
+ endif
+ 
+ with_intel_elk = get_option('intel-elk')
+--- a/src/intel/perf/intel_perf.c
++++ b/src/intel/perf/intel_perf.c
+@@ -478,79 +478,169 @@
+ {
+    switch (devinfo->platform) {
+    case INTEL_PLATFORM_HSW:
++#ifdef INTEL_PERF_METRICS_HSW
+       return intel_oa_register_queries_hsw;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_CHV:
++#ifdef INTEL_PERF_METRICS_CHV
+       return intel_oa_register_queries_chv;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_BDW:
++#ifdef INTEL_PERF_METRICS_BDW
+       return intel_oa_register_queries_bdw;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_BXT:
++#ifdef INTEL_PERF_METRICS_BXT
+       return intel_oa_register_queries_bxt;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_SKL:
++#ifdef INTEL_PERF_METRICS_SKLGT2
+       if (devinfo->gt == 2)
+          return intel_oa_register_queries_sklgt2;
++#endif
++#ifdef INTEL_PERF_METRICS_SKLGT3
+       if (devinfo->gt == 3)
+          return intel_oa_register_queries_sklgt3;
++#endif
++#ifdef INTEL_PERF_METRICS_SKLGT4
+       if (devinfo->gt == 4)
+          return intel_oa_register_queries_sklgt4;
++#endif
+       return NULL;
+    case INTEL_PLATFORM_KBL:
++#ifdef INTEL_PERF_METRICS_KBLGT2
+       if (devinfo->gt == 2)
+          return intel_oa_register_queries_kblgt2;
++#endif
++#ifdef INTEL_PERF_METRICS_KBLGT3
+       if (devinfo->gt == 3)
+          return intel_oa_register_queries_kblgt3;
++#endif
+       return NULL;
+    case INTEL_PLATFORM_GLK:
++#ifdef INTEL_PERF_METRICS_GLK
+       return intel_oa_register_queries_glk;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_CFL:
++#ifdef INTEL_PERF_METRICS_CFLGT2
+       if (devinfo->gt == 2)
+          return intel_oa_register_queries_cflgt2;
++#endif
++#ifdef INTEL_PERF_METRICS_CFLGT3
+       if (devinfo->gt == 3)
+          return intel_oa_register_queries_cflgt3;
++#endif
+       return NULL;
+    case INTEL_PLATFORM_ICL:
++#ifdef INTEL_PERF_METRICS_ICL
+       return intel_oa_register_queries_icl;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_EHL:
++#ifdef INTEL_PERF_METRICS_EHL
+       return intel_oa_register_queries_ehl;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_TGL:
++#ifdef INTEL_PERF_METRICS_TGLGT1
+       if (devinfo->gt == 1)
+          return intel_oa_register_queries_tglgt1;
++#endif
++#ifdef INTEL_PERF_METRICS_TGLGT2
+       if (devinfo->gt == 2)
+          return intel_oa_register_queries_tglgt2;
++#endif
+       return NULL;
+    case INTEL_PLATFORM_RKL:
++#ifdef INTEL_PERF_METRICS_RKL
+       return intel_oa_register_queries_rkl;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_DG1:
++#ifdef INTEL_PERF_METRICS_DG1
+       return intel_oa_register_queries_dg1;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_ADL:
+    case INTEL_PLATFORM_RPL:
++#ifdef INTEL_PERF_METRICS_ADL
+       return intel_oa_register_queries_adl;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_DG2_G10:
++#ifdef INTEL_PERF_METRICS_ACMGT3
+       return intel_oa_register_queries_acmgt3;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_DG2_G11:
++#ifdef INTEL_PERF_METRICS_ACMGT1
+       return intel_oa_register_queries_acmgt1;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_DG2_G12:
++#ifdef INTEL_PERF_METRICS_ACMGT2
+       return intel_oa_register_queries_acmgt2;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_MTL_U:
+    case INTEL_PLATFORM_MTL_H:
++#ifdef INTEL_PERF_METRICS_MTLGT2
+       if (intel_device_info_eu_total(devinfo) <= 64)
+          return intel_oa_register_queries_mtlgt2;
++#endif
++#ifdef INTEL_PERF_METRICS_MTLGT3
+       if (intel_device_info_eu_total(devinfo) <= 128)
+          return intel_oa_register_queries_mtlgt3;
++#endif
+       return NULL;
+    case INTEL_PLATFORM_ARL_U:
+    case INTEL_PLATFORM_ARL_H:
++#ifdef INTEL_PERF_METRICS_ARLGT1
+       if (intel_device_info_eu_total(devinfo) <= 64)
+          return intel_oa_register_queries_arlgt1;
++#endif
++#ifdef INTEL_PERF_METRICS_ARLGT2
+       if (intel_device_info_eu_total(devinfo) <= 128)
+          return intel_oa_register_queries_arlgt2;
++#endif
+       return NULL;
+    case INTEL_PLATFORM_LNL:
++#ifdef INTEL_PERF_METRICS_LNL
+       return intel_oa_register_queries_lnl;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_BMG:
++#ifdef INTEL_PERF_METRICS_BMG
+       return intel_oa_register_queries_bmg;
++#else
++      return NULL;
++#endif
+    case INTEL_PLATFORM_PTL:
+    case INTEL_PLATFORM_WCL:
++#ifdef INTEL_PERF_METRICS_PTL
+       return intel_oa_register_queries_ptl;
++#else
++      return NULL;
++#endif
+    default:
+       return NULL;
+    }
+--- a/src/intel/perf/meson.build
++++ b/src/intel/perf/meson.build
+@@ -1,4 +1,4 @@
+-intel_hw_metrics = [
++intel_all_hw_metrics = [
+   'hsw',
+   'bdw', 'chv',
+   'sklgt2', 'sklgt3', 'sklgt4',
+@@ -14,6 +14,16 @@
+   'bmg',
+   'ptl',
+ ]
++
++intel_hw_metrics = get_option('intel-perf-metrics')
++if intel_hw_metrics.contains('all')
++  if intel_hw_metrics.length() != 1
++    error('The all value for intel-perf-metrics cannot be combined with individual metric sets.')
++  endif
++  intel_hw_metrics = intel_all_hw_metrics
++elif intel_hw_metrics.length() == 0
++  error('intel-perf-metrics must select at least one metric set.')
++endif
+ 
+ intel_hw_metrics_xml_files = []
+ foreach hw : intel_hw_metrics
+@@ -45,13 +55,18 @@
+ )
+ intel_perf_sources += intel_perf_gen_sources
+ 
++intel_perf_c_args = [no_override_init_args, soong_compat_c_args, sse2_arg]
++foreach hw : intel_hw_metrics
++  intel_perf_c_args += ['-DINTEL_PERF_METRICS_' + hw.to_upper()]
++endforeach
++
+ libintel_perf = static_library(
+   'intel_perf',
+   intel_perf_sources,
+   include_directories : [
+     inc_include, inc_src, inc_intel,
+   ],
+-  c_args : [no_override_init_args, soong_compat_c_args, sse2_arg],
++  c_args : intel_perf_c_args,
+   cpp_args : [sse2_arg],
+   gnu_symbol_visibility : 'hidden',
+   dependencies : [idep_intel_dev],
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -18,7 +18,9 @@
+ #include "compiler/brw/brw_nir.h"
+ #include "compiler/brw/brw_nir_rt.h"
+ #include "compiler/intel_nir.h"
++#ifdef ANV_HAVE_JAY
+ #include "compiler/jay/jay.h"
++#endif
+ 
+ #include "git_sha1.h"
+ 
+@@ -2028,6 +2030,7 @@
+ }
+ 
+ 
++#ifdef ANV_HAVE_JAY
+ static struct jay_shader_bin *
+ anv_shader_compile_jay(const struct intel_device_info *devinfo, void *mem_ctx,
+                        nir_shader *nir,
+@@ -2206,6 +2209,8 @@
+ 
+    return main_bin;
+ }
++
++#endif
+ 
+ static VkResult
+ anv_shader_compile(struct vk_device *vk_device,
+@@ -2476,6 +2481,7 @@
+ 
+       shader_data->prog_data.base.source_hash = shader_data->source_hash;
+ 
++#ifdef ANV_HAVE_JAY
+       if (intel_use_jay(devinfo, nir)) {
+          struct jay_shader_bin *bin =
+             anv_shader_compile_jay(devinfo, mem_ctx, nir, &params, shader_data);
+@@ -2491,7 +2497,9 @@
+             prog_data->local_size[1] = nir->info.workgroup_size[1];
+             prog_data->local_size[2] = nir->info.workgroup_size[2];
+          }
+-      } else {
++      } else
++#endif
++      {
+          const bool has_resume_shaders =
+             mesa_shader_stage_is_rt(nir->info.stage) &&
+             params.bs.num_resume_shaders > 0;
+--- a/src/intel/vulkan/anv_util.c
++++ b/src/intel/vulkan/anv_util.c
+@@ -37,7 +37,9 @@
+ #include "vk_enum_to_str.h"
+ 
+ #include "compiler/brw/brw_nir_rt.h"
++#ifdef ANV_HAVE_JAY
+ #include "compiler/jay/jay.h"
++#endif
+ #include "shaders/float64_spv.h"
+ 
+ #ifdef NO_REGEX
+@@ -456,6 +458,7 @@
+       };
+ 
+       const unsigned *tramp_data = NULL;
++#ifdef ANV_HAVE_JAY
+       if (intel_use_jay(device->info, trampoline_nir)) {
+          struct jay_compile_params params = {
+             .mem_ctx = tmp_ctx,
+@@ -466,7 +469,9 @@
+          };
+          struct jay_shader_bin *bin = jay_compile(device->info, &params);
+          tramp_data = bin->kernel;
+-      } else {
++      } else
++#endif
++      {
+          struct brw_compile_params params = {
+             .mem_ctx = tmp_ctx,
+             .nir = trampoline_nir,
+@@ -532,6 +537,7 @@
+ 
+       struct brw_bs_prog_data return_prog_data = { 0, };
+       const unsigned *return_data = NULL;
++#ifdef ANV_HAVE_JAY
+       if (intel_use_jay(device->info, trivial_return_nir)) {
+          struct jay_compile_params params = {
+             .mem_ctx = tmp_ctx,
+@@ -542,7 +548,9 @@
+          };
+          struct jay_shader_bin *bin = jay_compile(device->info, &params);
+          return_data = bin->kernel;
+-      } else {
++      } else
++#endif
++      {
+          struct brw_compile_params params = {
+             .mem_ctx = tmp_ctx,
+             .nir = trivial_return_nir,
+@@ -607,6 +615,7 @@
+ 
+       struct brw_bs_prog_data return_prog_data = { 0, };
+       const unsigned *return_data = NULL;
++#ifdef ANV_HAVE_JAY
+       if (intel_use_jay(device->info, null_ahs_nir)) {
+          struct jay_compile_params params = {
+             .mem_ctx = tmp_ctx,
+@@ -617,7 +626,9 @@
+          };
+          struct jay_shader_bin *bin = jay_compile(device->info, &params);
+          return_data = bin->kernel;
+-      } else {
++      } else
++#endif
++      {
+          struct brw_compile_params params = {
+             .mem_ctx = tmp_ctx,
+             .nir = null_ahs_nir,
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -8,6 +8,9 @@
+   sse2_args,
+   soong_compat_c_args,
+ ]
++if with_intel_jay
++  anv_flags += '-DANV_HAVE_JAY'
++endif
+ 
+ # Shared ANV code dispatches to per-generation implementations at runtime.
+ foreach _gfx_ver : anv_gfx_versions

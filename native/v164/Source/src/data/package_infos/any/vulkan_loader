@@ -1,0 +1,25 @@
+name            vulkan_loader
+version         %HAIKU_VERSION%
+architecture    %HAIKU_PACKAGING_ARCH%
+summary         "Khronos Vulkan loader"
+description     "The Khronos Vulkan loader shared library."
+
+packager        "RenkuOS build system"
+vendor          "RenkuOS"
+
+copyrights      "The Khronos Group and Vulkan-Loader contributors"
+licenses {
+	"Apache v2"
+	MIT
+}
+flags           system_package
+
+provides {
+	vulkan_loader = 1.4.363
+	lib:libvulkan.so = 1.4.363
+	lib:libvulkan.so.1 = 1.4.363
+}
+
+requires {
+	lib:libroot
+}

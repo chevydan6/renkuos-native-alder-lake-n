@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] Add Haiku core runtime support
+SPDX-License-Identifier: Apache-2.0
+
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ea5aef3..281d18f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -105,6 +105,15 @@ if(UNIX)
+-    set(FALLBACK_CONFIG_DIRS "/etc/xdg" CACHE STRING
+-            "Search path to use when XDG_CONFIG_DIRS is unset or empty or the current process is SUID/SGID. Default is freedesktop compliant.")
+-    set(FALLBACK_DATA_DIRS "/usr/local/share:/usr/share" CACHE STRING
+-            "Search path to use when XDG_DATA_DIRS is unset or empty or the current process is SUID/SGID. Default is freedesktop compliant.")
+-    set(SYSCONFDIR "" CACHE STRING
+-            "System-wide search directory. If not set or empty, CMAKE_INSTALL_FULL_SYSCONFDIR and /etc are used.")
++    if(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
++        set(FALLBACK_CONFIG_DIRS "/boot/system/settings" CACHE STRING
++                "Search path to use when XDG_CONFIG_DIRS is unset or empty or the current process is SUID/SGID.")
++        set(FALLBACK_DATA_DIRS "/boot/system/data" CACHE STRING
++                "Search path to use when XDG_DATA_DIRS is unset or empty or the current process is SUID/SGID.")
++        set(SYSCONFDIR "/boot/system/settings" CACHE STRING
++                "System-wide search directory for Vulkan configuration and manifests.")
++    else()
++        set(FALLBACK_CONFIG_DIRS "/etc/xdg" CACHE STRING
++                "Search path to use when XDG_CONFIG_DIRS is unset or empty or the current process is SUID/SGID. Default is freedesktop compliant.")
++        set(FALLBACK_DATA_DIRS "/usr/local/share:/usr/share" CACHE STRING
++                "Search path to use when XDG_DATA_DIRS is unset or empty or the current process is SUID/SGID. Default is freedesktop compliant.")
++        set(SYSCONFDIR "" CACHE STRING
++                "System-wide search directory. If not set or empty, CMAKE_INSTALL_FULL_SYSCONFDIR and /etc are used.")
++    endif()
+@@ -166,0 +176,4 @@ elseif(CMAKE_SYSTEM_NAME MATCHES "QNX")
++elseif(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
++    # Build the core Vulkan loader and headless surface support. Native window
++    # system integration can be added without changing the ICD dispatch layer.
++    message(STATUS "Haiku build: native window-system integration is not configured")
+@@ -293 +306,5 @@ if (NOT (WIN32 OR APPLE))
+-        message(WARNING "Using non-secure environmental lookups. This loader will not properly disable environment variables when run with elevated permissions.")
++        # Haiku uses the loader's get*id identity check instead of either libc
++        # secure_getenv symbol.
++        if (NOT CMAKE_SYSTEM_NAME STREQUAL "Haiku")
++            message(WARNING "Using non-secure environmental lookups. This loader will not properly disable environment variables when run with elevated permissions.")
++        endif()
+diff --git a/loader/loader_environment.c b/loader/loader_environment.c
+index d042818..0cba2a9 100644
+--- a/loader/loader_environment.c
++++ b/loader/loader_environment.c
+@@ -41 +41,14 @@
+-bool is_high_integrity(void) { return geteuid() != getuid() || getegid() != getgid(); }
++bool is_high_integrity(void) {
++#if defined(__HAIKU__)
++    uid_t ruid, euid, suid;
++    gid_t rgid, egid, sgid;
++
++    if (getresuid(&ruid, &euid, &suid) != 0 || getresgid(&rgid, &egid, &sgid) != 0) {
++        return true;
++    }
++
++    return ruid != euid || euid != suid || rgid != egid || egid != sgid;
++#else
++    return geteuid() != getuid() || getegid() != getgid();
++#endif
++}
+@@ -53,2 +66,2 @@ char *loader_secure_getenv(const char *name, const struct loader_instance *inst)
+-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+-    // Apple does not appear to have a secure getenv implementation.
++#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__HAIKU__)
++    // These platforms use an identity check instead of secure_getenv.
+diff --git a/loader/vk_loader_platform.h b/loader/vk_loader_platform.h
+index d642961..3b04594 100644
+--- a/loader/vk_loader_platform.h
++++ b/loader/vk_loader_platform.h
+@@ -46,2 +46,3 @@
+-#if defined(__linux__) || defined(__APPLE__) || defined(__Fuchsia__) || defined(__QNX__) || defined(__FreeBSD__) || \
+-    defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__) || defined(__GNU__) || defined(__CYGWIN__)
++#if defined(__linux__) || defined(__HAIKU__) || defined(__APPLE__) || defined(__Fuchsia__) || \
++    defined(__QNX__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || \
++    defined(__DragonFly__) || defined(__GNU__) || defined(__CYGWIN__)
+@@ -306 +307,32 @@ static inline char *loader_platform_dirname(char *path) { return dirname(path);
+-#if defined(__linux__) || defined(__GNU__) || defined(__CYGWIN__)
++#if defined(__HAIKU__)
++#include <kernel/image.h>
++static inline char *loader_platform_executable_path(char *buffer, size_t size) {
++    int32 cookie = 0;
++    image_info info;
++
++    if (NULL == buffer || size == 0) {
++        return NULL;
++    }
++
++    while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
++        if (info.type != B_APP_IMAGE) {
++            continue;
++        }
++
++        const char *name_end = memchr(info.name, '\0', sizeof(info.name));
++        if (NULL == name_end) {
++            return NULL;
++        }
++
++        size_t path_size = (size_t)(name_end - info.name);
++        if (path_size == 0 || path_size >= size) {
++            return NULL;
++        }
++
++        memcpy(buffer, info.name, path_size + 1);
++        return buffer;
++    }
++
++    return NULL;
++}
++#elif defined(__linux__) || defined(__GNU__) || defined(__CYGWIN__)

@@ -1,0 +1,57 @@
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -356,6 +356,18 @@
+ }
+ 
+ 
++/* RenkuOS GFX12.0 currently routes submissions through an owner that does not
++ * support the extended bindless descriptor messages used by the descriptor
++ * buffer and descriptor heap interfaces. Keep the driver on ordinary Vulkan
++ * descriptor sets for this platform/device profile.
++ */
++static bool
++anv_uses_renkuos_gfx120_legacy_descriptors(const struct anv_physical_device *device)
++{
++   return device->info.kmd_type == INTEL_KMD_TYPE_RENKUOS &&
++          device->info.verx10 == 120;
++}
++
+ static void
+ get_device_extensions(const struct anv_physical_device *device,
+                       struct vk_device_extension_table *ext)
+@@ -545,8 +557,8 @@
+       .EXT_depth_clip_control                = true,
+       .EXT_depth_clip_enable                 = true,
+       .EXT_depth_range_unrestricted          = device->info.ver >= 20,
+-      .EXT_descriptor_buffer                 = true,
+-      .EXT_descriptor_heap                   = true,
++      .EXT_descriptor_buffer                 = !anv_uses_renkuos_gfx120_legacy_descriptors(device),
++      .EXT_descriptor_heap                   = !anv_uses_renkuos_gfx120_legacy_descriptors(device),
+       .EXT_descriptor_indexing               = true,
+       .EXT_device_address_binding_report     = true,
+       /* Emitting a single compute dispatch potentially lot of memory (> 4KiB)
+@@ -1182,10 +1194,10 @@
+       .shaderExpectAssume = true,
+ 
+       /* VK_EXT_descriptor_buffer */
+-      .descriptorBuffer = true,
+-      .descriptorBufferCaptureReplay = true,
++      .descriptorBuffer = !anv_uses_renkuos_gfx120_legacy_descriptors(pdevice),
++      .descriptorBufferCaptureReplay = !anv_uses_renkuos_gfx120_legacy_descriptors(pdevice),
+       .descriptorBufferImageLayoutIgnored = false,
+-      .descriptorBufferPushDescriptors = true,
++      .descriptorBufferPushDescriptors = !anv_uses_renkuos_gfx120_legacy_descriptors(pdevice),
+ 
+       /* VK_EXT_map_memory_placed */
+       .memoryMapPlaced = true,
+@@ -1309,8 +1321,8 @@
+       .shaderConstantData = true,
+ 
+       /* VK_EXT_descriptor_heap */
+-      .descriptorHeap = true,
+-      .descriptorHeapCaptureReplay = true,
++      .descriptorHeap = !anv_uses_renkuos_gfx120_legacy_descriptors(pdevice),
++      .descriptorHeapCaptureReplay = !anv_uses_renkuos_gfx120_legacy_descriptors(pdevice),
+ 
+       /* VK_EXT_device_generated_commands */
+       .deviceGeneratedCommands = true,

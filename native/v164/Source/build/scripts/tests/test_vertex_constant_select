@@ -1,0 +1,25 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+patch="$root/3rdparty/mesa/patches/mesa-26.3.0/0082-anv-vertex-constant-select.patch"
+# Patch 0082 inserts a single block into lower_load_constant.
+sed -n '/^@@/,$ { /^+/s/^+//p; }' "$patch" >"$tmp/vertex_constant_select.inc"
+# Apply the follow-up patch in its original line positions.
+{
+	for ((i = 1; i < 28; i++)); do echo; done
+	cat "$tmp/vertex_constant_select.inc"
+} >"$tmp/unit.c"
+patch -s --fuzz=0 "$tmp/unit.c" <"${patch%/*}/0083-anv-dword-pairs.patch"
+tail -n +28 "$tmp/unit.c" >"$tmp/vertex_constant_select.inc"
+for mode in normal address undefined; do
+	flags=()
+	if [[ $mode != normal ]]; then
+		flags=(-fsanitize="$mode" -fno-sanitize-recover=all)
+	fi
+	"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -no-pie "${flags[@]}" \
+		-I"$tmp" "$root/3rdparty/mesa/tests/test_vertex_constant_select.cpp" -o "$tmp/check"
+	"$tmp/check" "$@"
+done

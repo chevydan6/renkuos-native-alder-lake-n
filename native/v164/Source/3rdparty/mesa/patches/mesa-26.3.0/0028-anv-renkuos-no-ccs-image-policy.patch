@@ -1,0 +1,185 @@
+From: Codex <codex@openai.com>
+Subject: [PATCH] anv: gate AUX and CCS for RenkuOS images
+
+---
+diff --git a/src/intel/vulkan/anv_formats.c b/src/intel/vulkan/anv_formats.c
+--- a/src/intel/vulkan/anv_formats.c
++++ b/src/intel/vulkan/anv_formats.c
+@@ -675,0 +676,3 @@
++   if (!anv_kmd_allows_modifier(&physical_device->info, isl_mod_info))
++      return false;
++
+@@ -2200 +2203 @@
+-   const bool aux_supported =
++   const bool aux_supported = devinfo->kmd_type != INTEL_KMD_TYPE_RENKUOS &&
+diff --git a/src/intel/vulkan/anv_image.c b/src/intel/vulkan/anv_image.c
+--- a/src/intel/vulkan/anv_image.c
++++ b/src/intel/vulkan/anv_image.c
+@@ -233,0 +234,3 @@
++   if (devinfo->kmd_type == INTEL_KMD_TYPE_RENKUOS)
++      isl_usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
++
+@@ -472,0 +476,3 @@
++   if (devinfo->kmd_type == INTEL_KMD_TYPE_RENKUOS)
++      return false;
++
+@@ -1535,0 +1542,6 @@
++   const struct isl_drm_modifier_info *modifier_info =
++      isl_drm_modifier_get_info(drm_info->drmFormatModifier);
++   if (!anv_kmd_allows_modifier(devinfo, modifier_info))
++      return vk_errorf(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
++                       "DRM modifier requires AUX or compression support");
++
+@@ -2187,0 +2200,4 @@
++
++      if (!anv_kmd_allows_modifier(device->info, isl_mod_info))
++         return vk_errorf(device, VK_ERROR_FORMAT_NOT_SUPPORTED,
++                          "DRM modifier requires AUX or compression support");
+diff --git a/src/intel/vulkan/anv_kmd_backend.c b/src/intel/vulkan/anv_kmd_backend.c
+--- a/src/intel/vulkan/anv_kmd_backend.c
++++ b/src/intel/vulkan/anv_kmd_backend.c
+@@ -71,0 +72,22 @@
++
++void
++anv_renkuos_apply_image_policy(struct intel_device_info *info)
++{
++   if (info != NULL && info->kmd_type == INTEL_KMD_TYPE_RENKUOS)
++      info->has_aux_map = false;
++}
++
++bool
++anv_kmd_allows_modifier(const struct intel_device_info *info,
++                        const struct isl_drm_modifier_info *modifier)
++{
++   if (info == NULL || modifier == NULL)
++      return false;
++
++   if (info->kmd_type != INTEL_KMD_TYPE_RENKUOS)
++      return true;
++
++   return !modifier->supports_render_compression &&
++          !modifier->supports_media_compression &&
++          !modifier->supports_clear_color;
++}
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -3010 +3010,5 @@
+-   return device->kmd_backend->physical_device_get_parameters(device);
++   VkResult result =
++      device->kmd_backend->physical_device_get_parameters(device);
++   if (result == VK_SUCCESS)
++      anv_renkuos_apply_image_policy(&device->info);
++   return result;
+@@ -3226 +3230,2 @@
+-   device->has_compression_control = device->info.ver < 20;
++   device->has_compression_control = device->info.ver < 20 &&
++      device->info.kmd_type != INTEL_KMD_TYPE_RENKUOS;
+@@ -3235 +3240,2 @@
+-       device->drirc.features.fake_image_compression_control_xe2_plus);
++       device->drirc.features.fake_image_compression_control_xe2_plus) &&
++      device->info.kmd_type != INTEL_KMD_TYPE_RENKUOS;
+@@ -3514 +3520,2 @@
+-   device->has_compression_control = device->info.ver < 20;
++   device->has_compression_control = device->info.ver < 20 &&
++      device->info.kmd_type != INTEL_KMD_TYPE_RENKUOS;
+@@ -3517 +3524,2 @@
+-      device->info.ver < 20;
++      device->info.ver < 20 &&
++      device->info.kmd_type != INTEL_KMD_TYPE_RENKUOS;
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -5844,0 +5845,4 @@
++void anv_renkuos_apply_image_policy(struct intel_device_info *info);
++bool anv_kmd_allows_modifier(const struct intel_device_info *info,
++                             const struct isl_drm_modifier_info *modifier);
++
+diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -420,0 +421 @@
++    'tests/anv_renkuos_image_policy_test.c',
+diff --git a/src/intel/vulkan/tests/anv_renkuos_image_policy_test.c b/src/intel/vulkan/tests/anv_renkuos_image_policy_test.c
+new file mode 100644
+--- /dev/null
++++ b/src/intel/vulkan/tests/anv_renkuos_image_policy_test.c
+@@ -0,0 +1,72 @@
++/*
++ * Copyright © 2026 RenkuOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_private.h"
++#include "test_common.h"
++
++void anv_renkuos_image_policy_test(void);
++
++void
++anv_renkuos_image_policy_test(void)
++{
++   struct intel_device_info renku_info = {
++      .kmd_type = INTEL_KMD_TYPE_RENKUOS,
++      .ver = 12,
++      .verx10 = 120,
++      .has_aux_map = true,
++   };
++   struct intel_device_info i915_info = {
++      .kmd_type = INTEL_KMD_TYPE_I915,
++      .ver = 12,
++      .verx10 = 120,
++      .has_aux_map = true,
++   };
++
++   anv_renkuos_apply_image_policy(&renku_info);
++   ASSERT(!renku_info.has_aux_map);
++   anv_renkuos_apply_image_policy(&i915_info);
++   ASSERT(i915_info.has_aux_map);
++
++   struct anv_physical_device renku = { .info = renku_info };
++   struct anv_physical_device i915 = { .info = i915_info };
++   isl_device_init(&renku.isl_dev, &renku.info);
++   isl_device_init(&i915.isl_dev, &i915.info);
++   const isl_surf_usage_flags_t renku_usage =
++      anv_image_choose_isl_surf_usage(&renku, VK_FORMAT_R8G8B8A8_UNORM,
++                                      NULL, 0,
++                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
++                                      0, VK_IMAGE_ASPECT_COLOR_BIT, 0);
++   const isl_surf_usage_flags_t i915_usage =
++      anv_image_choose_isl_surf_usage(&i915, VK_FORMAT_R8G8B8A8_UNORM,
++                                      NULL, 0,
++                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
++                                      0, VK_IMAGE_ASPECT_COLOR_BIT, 0);
++   ASSERT(renku_usage & ISL_SURF_USAGE_DISABLE_AUX_BIT);
++   ASSERT(!(i915_usage & ISL_SURF_USAGE_DISABLE_AUX_BIT));
++
++   ASSERT(!anv_formats_ccs_e_compatible(&renku, 0,
++                                        VK_FORMAT_R8G8B8A8_UNORM,
++                                        VK_IMAGE_TILING_OPTIMAL, NULL));
++   ASSERT(anv_formats_ccs_e_compatible(&i915, 0,
++                                       VK_FORMAT_R8G8B8A8_UNORM,
++                                       VK_IMAGE_TILING_OPTIMAL, NULL));
++
++   const struct isl_drm_modifier_info ccs_modifier = {
++      .modifier = 1,
++      .supports_render_compression = true,
++   };
++   const struct isl_drm_modifier_info aux_modifier = {
++      .modifier = 2,
++      .supports_media_compression = true,
++   };
++   const struct isl_drm_modifier_info plain_modifier = {
++      .modifier = 3,
++   };
++   ASSERT(!anv_kmd_allows_modifier(&renku_info, &ccs_modifier));
++   ASSERT(!anv_kmd_allows_modifier(&renku_info, &aux_modifier));
++   ASSERT(anv_kmd_allows_modifier(&renku_info, &plain_modifier));
++   ASSERT(anv_kmd_allows_modifier(&i915_info, &ccs_modifier));
++   ASSERT(anv_kmd_allows_modifier(&i915_info, &aux_modifier));
++}
+diff --git a/src/intel/vulkan/tests/anv_tests.cpp b/src/intel/vulkan/tests/anv_tests.cpp
+--- a/src/intel/vulkan/tests/anv_tests.cpp
++++ b/src/intel/vulkan/tests/anv_tests.cpp
+@@ -30,0 +31,2 @@
++ANV_C_TEST(RenkuOS, Gfx120ImageAuxPolicy,
++           anv_renkuos_image_policy_test);

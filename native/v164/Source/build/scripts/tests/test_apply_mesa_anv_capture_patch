@@ -1,0 +1,38 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+[[ $# -eq 1 ]] || {
+	echo "Usage: $0 <pristine-mesa-26.3.0-source-dir>" >&2
+	exit 2
+}
+
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+source=$(cd "$1" && pwd -P)
+patch="$root/3rdparty/mesa/patches/mesa-26.3.0/0064-anv-renkuos-capture-uploaded-shader-code.patch"
+apply="$root/build/scripts/apply_mesa_anv_patches"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/mesa-anv-capture-apply.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+[[ $(<"$source/VERSION") == 26.3.0 ]]
+mkdir -p "$tmp/source/src/intel/vulkan" "$tmp/source/src/intel/mda" \
+	"$tmp/patches"
+printf '26.3.0\n' > "$tmp/source/VERSION"
+for file in \
+	src/intel/vulkan/anv_shader.c \
+	src/intel/vulkan/anv_private.h \
+	src/intel/mda/debug_archiver.c \
+	src/intel/mda/debug_archiver.h; do
+	mkdir -p "$tmp/source/$(dirname "$file")"
+	cp -p "$source/$file" "$tmp/source/$file"
+done
+cp -p "$patch" "$tmp/patches/"
+
+"$apply" "$tmp/source" "$tmp/patches"
+grep -Fq 'RENKUOS_ANV_PATCH_0064_SHADER_UPLOAD' \
+	"$tmp/source/src/intel/vulkan/anv_shader.c"
+grep -Fq 'debug_archiver_try_write_file' \
+	"$tmp/source/src/intel/mda/debug_archiver.c"
+
+echo "Mesa 0064 patch selection and application passed"

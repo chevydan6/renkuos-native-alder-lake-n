@@ -1,0 +1,78 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+usage() {
+	echo "Usage: $0 <mesa-26.3.0-source-dir> [patch-series-dir]" >&2
+	exit 2
+}
+
+[[ $# -ge 1 && $# -le 2 ]] || usage
+
+script_dir=$(cd "$(dirname "$0")" && pwd -P)
+repo_root=$(cd "$script_dir/../.." && pwd -P)
+source_dir=$(cd "$1" && pwd -P)
+patch_dir_input=${2:-"$repo_root/3rdparty/mesa/patches/mesa-26.3.0"}
+
+[[ -f "$source_dir/VERSION" ]] || {
+	echo "Missing Mesa VERSION file in $source_dir" >&2
+	exit 1
+}
+version=$(<"$source_dir/VERSION")
+[[ "$version" == 26.3.0 ]] || {
+	echo "Expected Mesa 26.3.0 source, found '$version' in $source_dir/VERSION" >&2
+	exit 1
+}
+if [[ -e "$source_dir/src/intel/vulkan/anv_renkuos_discovery.c" ]]; then
+	echo "Mesa source already contains the RenkuOS ANV patch marker" >&2
+	echo "Re-extract the pinned Mesa 26.3.0 archive before applying the series." >&2
+	exit 1
+fi
+[[ -d "$patch_dir_input" ]] || {
+	echo "Missing Mesa ANV patch series directory: $patch_dir_input" >&2
+	exit 1
+}
+patch_dir=$(cd "$patch_dir_input" && pwd -P)
+command -v patch >/dev/null || {
+	echo "Can't find patch for strict patch application" >&2
+	exit 1
+}
+
+export LC_ALL=C
+shopt -s nullglob
+patches=("$patch_dir"/[0-9][0-9][0-9][0-9]-*.patch)
+((${#patches[@]} > 0)) || {
+	echo "No numbered Mesa ANV patches found in $patch_dir" >&2
+	exit 1
+}
+
+for patch_file in "${patches[@]}"; do
+	if ! output=$(cd "$source_dir" && patch --batch --forward --fuzz=0 \
+		--dry-run -p1 -i "$patch_file" 2>&1); then
+		printf '%s\n' "$output" >&2
+		echo "Patch is not applicable to the current Mesa source: $(basename "$patch_file")" >&2
+		echo "Use a pristine Mesa 26.3.0 source tree; do not continue from a partially patched tree." >&2
+		exit 1
+	fi
+	if grep -Eq 'Skipping patch|Reversed .*patch detected' <<< "$output"; then
+		printf '%s\n' "$output" >&2
+		echo "Patch is already present in the current Mesa source: $(basename "$patch_file")" >&2
+		exit 1
+	fi
+	if ! output=$(cd "$source_dir" && patch --batch --forward --fuzz=0 \
+		-p1 -i "$patch_file" 2>&1); then
+		printf '%s\n' "$output" >&2
+		echo "Patch failed while modifying Mesa source: $(basename "$patch_file")" >&2
+		echo "Re-extract the pinned archive before retrying the patch series." >&2
+		exit 1
+	fi
+	if grep -Eq 'Skipping patch|Reversed .*patch detected' <<< "$output"; then
+		printf '%s\n' "$output" >&2
+		echo "Patch was not applied to the current Mesa source: $(basename "$patch_file")" >&2
+		exit 1
+	fi
+	echo "Applied $(basename "$patch_file")"
+done
+
+echo "Applied ${#patches[@]} Mesa ANV patches to Mesa $version"

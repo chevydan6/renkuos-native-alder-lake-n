@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RenkuOS Graphics Work <graphics@renkuos.invalid>
+Date: Fri, 4 Dec 2026 00:00:00 +0900
+Subject: [PATCH] anv: emit private drawing rectangle before BLORP RCS work
+SPDX-License-Identifier: MIT
+
+ANV's existing RenkuOS workaround emits the full GFX120 drawing rectangle
+from the ordinary application draw path. BLORP emits internal rectangle
+primitives from its own render path, including a clear-only command buffer
+with no application draw. Re-emit the same full rectangle immediately before
+each private RenkuOS BLORP render operation. Leave non-private and non-GFX120
+paths unchanged.
+
+---
+diff --git a/src/intel/vulkan/genX_blorp_exec.c b/src/intel/vulkan/genX_blorp_exec.c
+--- a/src/intel/vulkan/genX_blorp_exec.c
++++ b/src/intel/vulkan/genX_blorp_exec.c
+@@ -382,6 +382,19 @@ blorp_exec_on_render(struct blorp_batch *batch,
+     */
+    genX(cmd_buffer_enable_pma_fix)(cmd_buffer, false);
+
++#if defined(__HAIKU__) && GFX_VERx10 == 120
++   /* The private owner enters each payload in a freshly prepared RCS context.
++    * Match the ordinary private draw setup; the BLORP viewport/scissor still
++    * determine which pixels its clear/copy primitive affects.
++    */
++   if (cmd_buffer->device->physical->renkuos_private_rcs) {
++      blorp_emit(batch, GENX(3DSTATE_DRAWING_RECTANGLE), rect) {
++         rect.ClippedDrawingRectangleXMax = UINT16_MAX;
++         rect.ClippedDrawingRectangleYMax = UINT16_MAX;
++      }
++   }
++#endif
++
+    blorp_exec(batch, params);
+
+ #if GFX_VER >= 11

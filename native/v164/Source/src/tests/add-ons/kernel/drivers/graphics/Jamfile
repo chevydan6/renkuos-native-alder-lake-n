@@ -1,0 +1,276 @@
+SubDir HAIKU_TOP src tests add-ons kernel drivers graphics ;
+
+UsePrivateHeaders [ FDirName graphics intel_extreme ] ;
+UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] : true ;
+
+SimpleTest intel_render_device_abi_test :
+	intel_render_device_abi_test.cpp
+	RenderDeviceAbi.cpp
+;
+
+SimpleTest intel_render_device_test : intel_render_device_test.cpp ;
+
+SimpleTest intel_n100_vblank_test : intel_n100_vblank_test.cpp ;
+
+SimpleTest intel_n100_ppgtt_vm_test : intel_n100_ppgtt_vm_test.cpp ;
+
+SimpleTest intel_n100_ppgtt_page_budget_test :
+	intel_n100_ppgtt_page_budget_test.cpp
+;
+
+SimpleTest intel_n100_pinned_pages_test : intel_n100_pinned_pages_test.cpp ;
+
+SimpleTest intel_n100_pinned_vm_budget_test : intel_n100_pinned_vm_budget_test.cpp ;
+
+SimpleTest intel_n100_client_vm_test : intel_n100_client_vm_test.cpp ;
+
+SimpleTest intel_n100_rcs_engine_test : intel_n100_rcs_engine_test.cpp ;
+
+SimpleTest intel_n100_rcs_anv_init_policy_test :
+	intel_n100_rcs_anv_init_policy_test.cpp
+;
+
+SimpleTest intel_n100_rcs_context_restore_batch_test :
+	intel_n100_rcs_context_restore_batch_test.cpp
+;
+SimpleTest intel_n100_rcs_owner_transaction_test :
+	intel_n100_rcs_owner_transaction_test.cpp
+;
+
+SimpleTest intel_n100_rcs_queue_image_test :
+	intel_n100_rcs_queue_image_test.cpp
+;
+
+SimpleTest intel_n100_rcs_queue_bank_test :
+	intel_n100_rcs_queue_bank_test.cpp
+;
+
+SimpleTest intel_n100_rcs_queue_backing_layout_test :
+	intel_n100_rcs_queue_backing_layout_test.cpp
+;
+
+SimpleTest intel_n100_rcs_private_queue_bootstrap_test :
+	intel_n100_rcs_private_queue_bootstrap_test.cpp
+;
+
+SimpleTest intel_n100_context_status_test :
+	intel_n100_context_status_test.cpp
+;
+
+SimpleTest intel_n100_render_queue_state_test :
+	intel_n100_render_queue_state_test.cpp
+;
+
+SimpleTest intel_n100_gen12_tlb_invalidate_test :
+	intel_n100_gen12_tlb_invalidate_test.cpp
+;
+
+SimpleTest intel_n100_gen12_batch_validator_test :
+	intel_n100_gen12_batch_validator_test.cpp
+;
+
+SimpleTest intel_n100_gen12_geometry_test :
+	intel_n100_gen12_geometry_test.cpp
+;
+
+SimpleTest intel_n100_gen12_primitive_decoder_test :
+	intel_n100_gen12_primitive_decoder_test.cpp
+;
+
+SimpleTest intel_n100_gen12_vf_topology_decoder_test :
+	intel_n100_gen12_vf_topology_decoder_test.cpp
+;
+
+SimpleTest intel_n100_gen12_state_base_address_decoder_test :
+	intel_n100_gen12_state_base_address_decoder_test.cpp
+;
+
+SimpleTest intel_n100_gen12_vertex_input_decoder_test :
+	intel_n100_gen12_vertex_input_decoder_test.cpp
+;
+
+SimpleTest intel_n100_gen12_vertex_input_state_test :
+	intel_n100_gen12_vertex_input_state_test.cpp
+;
+
+SimpleTest intel_n100_gen12_blend_state_test :
+	intel_n100_gen12_blend_state_test.cpp
+;
+
+SimpleTest intel_n100_gen12_render_stream_analyzer_test :
+	intel_n100_gen12_render_stream_analyzer_test.cpp
+;
+
+SimpleTest intel_n100_rm006_scene_grammar_test :
+	intel_n100_rm006_scene_grammar_test.cpp
+;
+
+SimpleTest intel_n100_gen12_push_constant_policy_test :
+	intel_n100_gen12_push_constant_policy_test.cpp
+;
+
+SimpleTest intel_n100_gen12_setup_stream_test :
+	intel_n100_gen12_setup_stream_test.cpp
+;
+
+SimpleTest intel_n100_gen12_owner_snapshot_test :
+	intel_n100_gen12_owner_snapshot_test.cpp
+;
+
+SimpleTest intel_n100_gen12_owner_snapshot_draw_test :
+	intel_n100_gen12_owner_snapshot_draw_test.cpp
+;
+
+SimpleTest intel_n100_gen12_raw_buffer_read_resolver_test :
+	intel_n100_gen12_raw_buffer_read_resolver_test.cpp
+;
+
+SimpleTest intel_n100_rm001_r8_two_pass_replay_test :
+	intel_n100_rm001_r8_two_pass_replay_test.cpp
+;
+
+SimpleTest intel_n100_rm001_v62_two_pass_replay_test :
+	intel_n100_rm001_v62_two_pass_replay_test.cpp
+;
+
+SimpleTest intel_n100_render_target_owner_image_test :
+	intel_n100_render_target_owner_image_test.cpp
+;
+
+SimpleTest intel_n100_gen12_render_target_validator_test :
+	intel_n100_gen12_render_target_validator_test.cpp
+;
+
+SimpleTest intel_n100_gen12_render_stage_state_test :
+	intel_n100_gen12_render_stage_state_test.cpp
+;
+
+SimpleTest intel_n100_gen12_shader_effect_policy_test :
+	intel_n100_gen12_shader_effect_policy_test.cpp
+;
+
+SimpleTest intel_n100_v62_captured_shader_policy_test :
+	intel_n100_v62_captured_shader_policy_test.cpp
+;
+
+SimpleTest intel_n100_gen12_transfer_yf_test :
+	intel_n100_gen12_transfer_yf_test.cpp
+;
+
+SimpleTest intel_n100_gen12_transfer_base_test :
+	intel_n100_gen12_transfer_base_test.cpp
+;
+
+SimpleTest intel_n100_gen12_transfer_ranges_test :
+	intel_n100_gen12_transfer_ranges_test.cpp
+;
+
+SimpleTest intel_n100_gen12_transfer_layout_test :
+	intel_n100_gen12_transfer_layout_test.cpp
+;
+
+SimpleTest intel_n100_gen12_transfer_descriptors_test :
+	intel_n100_gen12_transfer_descriptors_test.cpp
+;
+
+SimpleTest intel_n100_gen12_transfer_vertices_test :
+	intel_n100_gen12_transfer_vertices_test.cpp
+;
+
+SimpleTest intel_n100_gen12_transfer_payload_test :
+	intel_n100_gen12_transfer_payload_test.cpp
+;
+
+SimpleTest intel_n100_gen12_transfer_completion_test :
+	intel_n100_gen12_transfer_completion_test.cpp
+;
+
+SimpleTest intel_n100_gen12_transfer_mip_test :
+	intel_n100_gen12_transfer_mip_test.cpp
+;
+
+SimpleTest intel_n100_gen12_sampled_resource_resolver_test :
+	intel_n100_gen12_sampled_resource_resolver_test.cpp
+;
+
+SimpleTest intel_n100_gen12_sampled_source_locations_test :
+	intel_n100_gen12_sampled_source_locations_test.cpp
+;
+
+SimpleTest intel_n100_gen12_vertex_format_test :
+	intel_n100_gen12_vertex_format_test.cpp
+;
+
+SimpleTest intel_n100_gen12_sampled_surface_state_test :
+	intel_n100_gen12_sampled_surface_state_test.cpp
+;
+
+SimpleTest intel_n100_gen12_sampler_state_test :
+	intel_n100_gen12_sampler_state_test.cpp
+;
+
+SimpleTest intel_n100_gen12_typed_read_policy_test :
+	intel_n100_gen12_typed_read_policy_test.cpp
+;
+
+SimpleTest intel_n100_gen12_vf_state_decoder_test :
+	intel_n100_gen12_vf_state_decoder_test.cpp
+;
+
+SimpleTest intel_n100_dma_domain_test : intel_n100_dma_domain_test.cpp ;
+
+SimpleTest intel_render_device_test : intel_render_device_test.cpp ;
+
+SEARCH on [ FGristFiles RenderDeviceAbi.cpp ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel drivers graphics intel_extreme ] ;
+
+SEARCH on [ FGristFiles IntelN100PpgttVm.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100PinnedPages.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100ClientVm.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100SubmissionArena.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100PinnedVmBudget.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100PpgttPageTableBudget.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100Gen12TlbInvalidate.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100Gen12BatchValidator.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100Gen12Geometry.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100Gen12PrimitiveDecoder.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100Gen12VfTopologyDecoder.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100Gen12StateBaseAddressDecoder.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100Gen12VertexInputDecoder.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100Gen12VertexInputState.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100Gen12VfStateDecoder.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelN100Gen12VertexFormat.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+SEARCH on [ FGristFiles IntelVtdObservation.h ] =
+	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;

@@ -1,0 +1,124 @@
+--- a/src/intel/vulkan/anv_cmd_buffer.c
++++ b/src/intel/vulkan/anv_cmd_buffer.c
+@@ -28,6 +28,7 @@
+ #include <fcntl.h>
+ 
+ #include "anv_private.h"
++#include "anv_renkuos_push_constants.h"
+ #include "anv_measure.h"
+ 
+ #include "vk_common_entrypoints.h"
+@@ -1076,19 +1077,52 @@
+    const struct anv_cmd_graphics_state *gfx = &cmd_buffer->state.gfx;
+    const struct anv_bind_point_state *bind_state = gfx->base;
+    const struct anv_push_constants *data = &bind_state->push_constants;
+-   const uint32_t size = anv_push_constants_size(bind_state->binding_mode);
++   const uint32_t logical_size = anv_push_constants_size(bind_state->binding_mode);
++   const uint32_t client_data_size =
++      cmd_buffer->state.gfx.base->push_constants_client_size;
++   const size_t drv_data_offset = offsetof(struct anv_push_constants, drv_data);
++   const bool renkuos_gfx120 =
++      cmd_buffer->device->info->kmd_type == INTEL_KMD_TYPE_RENKUOS &&
++      cmd_buffer->device->info->verx10 == 120;
++   if (renkuos_gfx120 &&
++       (client_data_size > sizeof(data->client_data) ||
++        client_data_size > logical_size || drv_data_offset > logical_size)) {
++      anv_batch_set_error(&cmd_buffer->batch, VK_ERROR_INITIALIZATION_FAILED);
++      return ANV_STATE_NULL;
++   }
++
++   uint32_t allocation_size = logical_size;
++   if (!anv_renkuos_push_constants_allocation_size(logical_size,
++                                                   renkuos_gfx120,
++                                                   &allocation_size)) {
++      anv_batch_set_error(&cmd_buffer->batch, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      return ANV_STATE_NULL;
++   }
+ 
+    struct anv_state state =
+-      anv_cmd_buffer_alloc_temporary_state(cmd_buffer, size,
++      anv_cmd_buffer_alloc_temporary_state(cmd_buffer, allocation_size,
+                                            32 /* bottom 5 bits MBZ */);
+    if (state.alloc_size == 0)
+       return state;
+-
+-   memcpy(state.map, data->client_data,
+-          cmd_buffer->state.gfx.base->push_constants_client_size);
+-   memcpy(state.map + offsetof(struct anv_push_constants, drv_data),
+-          &data->drv_data,
+-          size - offsetof(struct anv_push_constants, drv_data));
++   if (renkuos_gfx120 && state.alloc_size < allocation_size) {
++      anv_batch_set_error(&cmd_buffer->batch, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      return ANV_STATE_NULL;
++   }
++
++   if (!anv_renkuos_push_constants_initialize(state.map, logical_size,
++                                               allocation_size,
++                                               renkuos_gfx120)) {
++      anv_batch_set_error(&cmd_buffer->batch, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      return ANV_STATE_NULL;
++   }
++
++   /* Copy only producer-owned logical bytes. On RenkuOS GFX120 the destination
++    * was zeroed above, so unused client-data holes and rounded padding stay
++    * deterministic without reading beyond their source objects.
++    */
++   memcpy(state.map, data->client_data, client_data_size);
++   memcpy(state.map + drv_data_offset,
++          &data->drv_data, logical_size - drv_data_offset);
+ 
+    return state;
+ }
+--- /dev/null
++++ b/src/intel/vulkan/anv_renkuos_push_constants.h
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef ANV_RENKUOS_PUSH_CONSTANTS_H
++#define ANV_RENKUOS_PUSH_CONSTANTS_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++
++static inline bool
++anv_renkuos_push_constants_allocation_size(uint32_t logical_size,
++                                           bool round_to_32,
++                                           uint32_t *allocation_size)
++{
++   if (allocation_size == NULL)
++      return false;
++
++   *allocation_size = logical_size;
++   if (!round_to_32)
++      return true;
++
++   if (logical_size > UINT32_MAX - 31)
++      return false;
++
++   *allocation_size = (logical_size + 31u) & ~31u;
++   return true;
++}
++
++/* Zero the whole destination allocation before the producer copies its
++ * logical source ranges. This deterministically initializes both structural
++ * gaps and the rounded trailing padding; it does not read source bytes.
++ */
++static inline bool
++anv_renkuos_push_constants_initialize(void *destination,
++                                      uint32_t logical_size,
++                                      uint32_t allocation_size,
++                                      bool zero_destination)
++{
++   if (logical_size > allocation_size)
++      return false;
++   if (!zero_destination)
++      return true;
++   if (destination == NULL && allocation_size != 0)
++      return false;
++
++   memset(destination, 0, allocation_size);
++   return true;
++}
++
++#endif

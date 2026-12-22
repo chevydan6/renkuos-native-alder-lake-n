@@ -1,0 +1,134 @@
+From: RenkuOS Mesa Integration <mesa@renkuos.invalid>
+Subject: anv: keep VA reserved while failed BO bind is retried
+
+The ordinary BO allocation path released the VMA immediately when
+vm_bind_bo() failed, before gem_close() retried an unbind. A retained
+partial mapping could therefore outlive its VA reservation. On RenkuOS,
+retry unbind before returning the VMA; leave it reserved on failure so
+gem_close can retry and retain the kernel BO if removal remains uncertain.
+
+---
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -3275,0 +3276,2 @@
++void anv_renkuos_cleanup_failed_bind(struct anv_device *device,
++                                     struct anv_bo *bo);
+diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -1607,0 +1608,21 @@
++void
++anv_renkuos_cleanup_failed_bind(struct anv_device *device, struct anv_bo *bo)
++{
++   if (device == NULL || bo == NULL || device->kmd_backend == NULL ||
++       device->kmd_backend->vm_unbind_bo == NULL)
++      return;
++
++   /* A failed VM_BIND can leave a retryable mapping behind. Keep the VA
++    * reserved unless unbind proves that mapping was removed; gem_close makes
++    * one final retry and preserves the BO on any further error.
++    */
++   if (device->kmd_backend->vm_unbind_bo(device, bo) == VK_SUCCESS) {
++      anv_bo_vma_free(device, bo);
++   } else {
++      /* Keep a patch-level identity in the linked DSO so packaging can reject
++       * a stale library built before this cleanup path was added.
++       */
++      mesa_loge("RENKUOS_ANV_PATCH_0032_BIND_RETRY: VM unbind still failed");
++   }
++}
++
+@@ -1812 +1827,4 @@
+-      anv_bo_vma_free(device, &new_bo);
++      if (device->info->kmd_type == INTEL_KMD_TYPE_RENKUOS)
++         anv_renkuos_cleanup_failed_bind(device, &new_bo);
++      else
++         anv_bo_vma_free(device, &new_bo);
+diff --git a/src/intel/vulkan/tests/anv_renkuos_backend_test.c b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+--- a/src/intel/vulkan/tests/anv_renkuos_backend_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+@@ -13,0 +14,12 @@
++static VkResult s_test_vm_unbind_result;
++static uint32_t s_test_vm_unbind_calls;
++
++static VkResult
++test_vm_unbind_bo(struct anv_device *device, struct anv_bo *bo)
++{
++   (void)device;
++   (void)bo;
++   s_test_vm_unbind_calls++;
++   return s_test_vm_unbind_result;
++}
++
+@@ -30,0 +43,70 @@
++   const struct anv_kmd_backend test_backend = {
++      .vm_unbind_bo = test_vm_unbind_bo,
++   };
++   vma_device.kmd_backend = &test_backend;
++
++   struct anv_bo failed_bind_bo = { .size = 4096 };
++   failed_bind_bo.offset = anv_vma_alloc(&vma_device, failed_bind_bo.size,
++                                         4096, ANV_BO_ALLOC_INTERNAL, 0,
++                                         &failed_bind_bo.vma_heap);
++   ASSERT(failed_bind_bo.offset != 0);
++   s_test_vm_unbind_result = VK_ERROR_DEVICE_LOST;
++   const uint32_t failed_cleanup_calls = s_test_vm_unbind_calls;
++   anv_renkuos_cleanup_failed_bind(&vma_device, &failed_bind_bo);
++   ASSERT(s_test_vm_unbind_calls == failed_cleanup_calls + 1);
++   ASSERT(failed_bind_bo.vma_heap == &vma_device.vma_hi);
++   ASSERT(!util_vma_heap_alloc_addr(&vma_device.vma_hi,
++                                    intel_48b_address(failed_bind_bo.offset),
++                                    failed_bind_bo.size));
++
++   /* The BO close callback's first retry also fails: VA must remain reserved. */
++   ASSERT(!anv_renkuos_release_bo_vma_after_unbind(
++      &vma_device, &failed_bind_bo, B_BUSY));
++   ASSERT(failed_bind_bo.vma_heap == &vma_device.vma_hi);
++   ASSERT(!util_vma_heap_alloc_addr(&vma_device.vma_hi,
++                                    intel_48b_address(failed_bind_bo.offset),
++                                    failed_bind_bo.size));
++
++   /* A later close retry succeeds, after which the same address is reusable. */
++   ASSERT(anv_renkuos_release_bo_vma_after_unbind(
++      &vma_device, &failed_bind_bo, B_OK));
++   ASSERT(failed_bind_bo.vma_heap == NULL);
++   ASSERT(util_vma_heap_alloc_addr(&vma_device.vma_hi,
++                                   intel_48b_address(failed_bind_bo.offset),
++                                   failed_bind_bo.size));
++   anv_vma_free(&vma_device, &vma_device.vma_hi, failed_bind_bo.offset,
++                failed_bind_bo.size);
++
++   struct anv_bo clean_bind_bo = { .size = 4096 };
++   clean_bind_bo.offset = anv_vma_alloc(&vma_device, clean_bind_bo.size,
++                                        4096, ANV_BO_ALLOC_INTERNAL, 0,
++                                        &clean_bind_bo.vma_heap);
++   ASSERT(clean_bind_bo.offset != 0);
++   s_test_vm_unbind_result = VK_SUCCESS;
++   anv_renkuos_cleanup_failed_bind(&vma_device, &clean_bind_bo);
++   ASSERT(clean_bind_bo.vma_heap == NULL);
++   ASSERT(util_vma_heap_alloc_addr(&vma_device.vma_hi,
++                                   intel_48b_address(clean_bind_bo.offset),
++                                   clean_bind_bo.size));
++   anv_vma_free(&vma_device, &vma_device.vma_hi, clean_bind_bo.offset,
++                clean_bind_bo.size);
++
++   struct anv_bo permanent_failure_bo = { .size = 4096 };
++   permanent_failure_bo.offset = anv_vma_alloc(&vma_device,
++      permanent_failure_bo.size, 4096, ANV_BO_ALLOC_INTERNAL, 0,
++      &permanent_failure_bo.vma_heap);
++   ASSERT(permanent_failure_bo.offset != 0);
++   s_test_vm_unbind_result = VK_ERROR_DEVICE_LOST;
++   anv_renkuos_cleanup_failed_bind(&vma_device, &permanent_failure_bo);
++   ASSERT(!anv_renkuos_release_bo_vma_after_unbind(
++      &vma_device, &permanent_failure_bo, B_BUSY));
++   ASSERT(!anv_renkuos_release_bo_vma_after_unbind(
++      &vma_device, &permanent_failure_bo, B_BUSY));
++   ASSERT(permanent_failure_bo.vma_heap == &vma_device.vma_hi);
++   ASSERT(!util_vma_heap_alloc_addr(&vma_device.vma_hi,
++                                    intel_48b_address(permanent_failure_bo.offset),
++                                    permanent_failure_bo.size));
++   anv_vma_free(&vma_device, permanent_failure_bo.vma_heap,
++                permanent_failure_bo.offset, permanent_failure_bo.size);
++   permanent_failure_bo.vma_heap = NULL;
++

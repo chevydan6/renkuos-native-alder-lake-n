@@ -1,0 +1,59 @@
+if $(TARGET_PACKAGING_ARCH) != x86_64 {
+	Exit "The RenkuOS Mesa ANV package currently supports x86_64 only." ;
+}
+
+if ! $(HAIKU_MESA_ANV_LIBRARY) {
+	Exit "Set HAIKU_MESA_ANV_LIBRARY to the built libvulkan_intel.so." ;
+}
+
+local mesaANVPackage = mesa_anv.hpkg ;
+HaikuPackage $(mesaANVPackage) ;
+
+local mesaANVManifest = [ FDirName $(HAIKU_TOP) 3rdparty mesa packaging
+	intel_icd.x86_64.json ] ;
+local mesaANVLibrary = $(HAIKU_MESA_ANV_LIBRARY) ;
+
+# Reject stale ANV DSOs before they enter either an image package or a
+# standalone package. The checks require 0032 cleanup plus 0064 capture and
+# 0065 tar-error and 0066 private-RCS gate markers; capture remains opt-in.
+local mesaANVValidation = <mesa-anv-validation>mesa-anv-build-note.json ;
+MakeLocate $(mesaANVValidation) : [ FDirName $(HAIKU_OUTPUT_DIR) objects
+	$(TARGET_PACKAGING_ARCH) mesa-anv-validation ] ;
+local mesaANVValidator = [ FDirName $(HAIKU_TOP) build scripts
+	check_mesa_anv_patch_level ] ;
+Depends $(mesaANVValidation) : $(mesaANVLibrary) $(mesaANVValidator) ;
+Always $(mesaANVValidation) ;
+
+actions ValidateMesaANVLibrary
+{
+	"$(2[2])" "$(2[1])" "$(1)"
+}
+
+ValidateMesaANVLibrary $(mesaANVValidation) : $(mesaANVLibrary)
+	$(mesaANVValidator) ;
+Depends $(mesaANVPackage) : $(mesaANVValidation) ;
+
+Depends $(mesaANVPackage) : $(mesaANVLibrary) $(mesaANVManifest) ;
+AddFilesToPackage lib : $(mesaANVLibrary) : libvulkan_intel.so ;
+AddFilesToPackage data vulkan icd.d : $(mesaANVManifest) ;
+
+# Write a detached note after package creation so its package hash can be
+# recorded without self-reference inside the package.
+local mesaANVPackageNote = mesa_anv.hpkg.build-note.json ;
+MakeLocate $(mesaANVPackageNote) : $(HAIKU_PACKAGES_DIR_$(TARGET_PACKAGING_ARCH)) ;
+local mesaANVBuildNoteWriter = [ FDirName $(HAIKU_TOP) build scripts
+	write_mesa_anv_build_note.py ] ;
+Depends $(mesaANVPackageNote) : $(mesaANVPackage) $(mesaANVLibrary)
+	$(mesaANVBuildNoteWriter) ;
+
+actions WriteMesaANVPackageBuildNote
+{
+	python3 "$(2[3])" --library "$(2[2])" \
+		--package "$(2[1])" --package-tool "$(2[4])" \
+		--output "$(1)"
+}
+
+WriteMesaANVPackageBuildNote $(mesaANVPackageNote) : $(mesaANVPackage)
+	$(mesaANVLibrary) $(mesaANVBuildNoteWriter) <build>package ;
+
+BuildHaikuPackage $(mesaANVPackage) : mesa_anv ;

@@ -1,0 +1,252 @@
+--- a/meson.options
++++ b/meson.options
+@@ -186,6 +186,14 @@
+   value : [],
+   choices : ['spirv', 'spirv64', 'all'],
+   description : 'Link libclc SPIR-V statically.',
++)
++
++option(
++  'intel-vulkan-gfx',
++  type : 'array',
++  value : ['all'],
++  choices : ['all', '90', '110', '120', '125', '200', '300', '350'],
++  description : 'Intel Vulkan hardware generations to build. Defaults to all supported generations.',
+ )
+ 
+ option(
+--- a/src/intel/meson.build
++++ b/src/intel/meson.build
+@@ -3,6 +3,19 @@
+ 
+ inc_intel = include_directories('.')
+ inc_intel_compiler = include_directories('compiler')
++
++if with_intel_vk
++  anv_supported_gfx_versions = ['90', '110', '120', '125', '200', '300', '350']
++  anv_gfx_versions = get_option('intel-vulkan-gfx')
++  if anv_gfx_versions.contains('all')
++    if anv_gfx_versions.length() != 1
++      error('The all value for intel-vulkan-gfx cannot be combined with individual generations.')
++    endif
++    anv_gfx_versions = anv_supported_gfx_versions
++  elif anv_gfx_versions.length() == 0
++    error('intel-vulkan-gfx must select at least one generation.')
++  endif
++endif
+ 
+ with_intel_elk = get_option('intel-elk')
+ 
+--- a/src/intel/shaders/meson.build
++++ b/src/intel/shaders/meson.build
+@@ -38,6 +38,19 @@
+                        [300,  30],
+                        [350,  35],
+                      ]
++
++# ANV is the only consumer of these shader bundles in a single-driver build.
++# Keep the per-generation binaries aligned with the selected ANV targets.
++if with_intel_vk and not with_gallium_iris and not with_intel_hasvk
++  anv_intel_shaders_gens = []
++  foreach gen : intel_shaders_gens
++    if anv_gfx_versions.contains(gen[0].to_string())
++      anv_intel_shaders_gens += [gen]
++    endif
++  endforeach
++  intel_shaders_gens = anv_intel_shaders_gens
++endif
++
+ intel_shaders = []
+ intel_shaders_headers = []
+ foreach gen : intel_shaders_gens
+--- a/src/intel/vulkan/anv_internal_kernels.c
++++ b/src/intel/vulkan/anv_internal_kernels.c
+@@ -37,13 +37,27 @@
+ #include "anv_internal_kernels.h"
+ #include "anv_nir.h"
+ 
++#if defined(ANV_SUPPORT_GFX90)
+ #include "intel_gfx90_shaders_binding.h"
++#endif
++#if defined(ANV_SUPPORT_GFX110)
+ #include "intel_gfx110_shaders_binding.h"
++#endif
++#if defined(ANV_SUPPORT_GFX120)
+ #include "intel_gfx120_shaders_binding.h"
++#endif
++#if defined(ANV_SUPPORT_GFX125)
+ #include "intel_gfx125_shaders_binding.h"
++#endif
++#if defined(ANV_SUPPORT_GFX200)
+ #include "intel_gfx200_shaders_binding.h"
++#endif
++#if defined(ANV_SUPPORT_GFX300)
+ #include "intel_gfx300_shaders_binding.h"
++#endif
++#if defined(ANV_SUPPORT_GFX350)
+ #include "intel_gfx350_shaders_binding.h"
++#endif
+ 
+ nir_def *
+ anv_resinfo(nir_builder *b,
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -7694,34 +7694,79 @@
+                                VkIndirectExecutionSetEXT,
+                                VK_OBJECT_TYPE_INDIRECT_EXECUTION_SET_EXT)
+ 
+-#define anv_genX(devinfo, thing) ({             \
+-   __typeof(&gfx9_##thing) genX_thing;          \
+-   switch ((devinfo)->verx10) {                 \
+-   case 90:                                     \
+-      genX_thing = &gfx9_##thing;               \
+-      break;                                    \
+-   case 110:                                    \
+-      genX_thing = &gfx11_##thing;              \
+-      break;                                    \
+-   case 120:                                    \
+-      genX_thing = &gfx12_##thing;              \
+-      break;                                    \
+-   case 125:                                    \
+-      genX_thing = &gfx125_##thing;             \
+-      break;                                    \
+-   case 200:                                    \
+-      genX_thing = &gfx20_##thing;              \
+-      break;                                    \
+-   case 300:                                    \
+-      genX_thing = &gfx30_##thing;              \
+-      break;                                    \
+-   case 350:                                    \
+-      genX_thing = &gfx35_##thing;              \
+-      break;                                    \
+-   default:                                     \
+-      UNREACHABLE("Unknown hardware generation"); \
+-   }                                            \
+-   genX_thing;                                  \
++#if !defined(ANV_SUPPORT_GFX90) && !defined(ANV_SUPPORT_GFX110) && \
++    !defined(ANV_SUPPORT_GFX120) && !defined(ANV_SUPPORT_GFX125) && \
++    !defined(ANV_SUPPORT_GFX200) && !defined(ANV_SUPPORT_GFX300) && \
++    !defined(ANV_SUPPORT_GFX350)
++#error "ANV must build at least one hardware generation"
++#endif
++
++#if defined(ANV_SUPPORT_GFX90)
++#define ANV_GENX_PRIMARY(thing) gfx9_##thing
++#elif defined(ANV_SUPPORT_GFX110)
++#define ANV_GENX_PRIMARY(thing) gfx11_##thing
++#elif defined(ANV_SUPPORT_GFX120)
++#define ANV_GENX_PRIMARY(thing) gfx12_##thing
++#elif defined(ANV_SUPPORT_GFX125)
++#define ANV_GENX_PRIMARY(thing) gfx125_##thing
++#elif defined(ANV_SUPPORT_GFX200)
++#define ANV_GENX_PRIMARY(thing) gfx20_##thing
++#elif defined(ANV_SUPPORT_GFX300)
++#define ANV_GENX_PRIMARY(thing) gfx30_##thing
++#elif defined(ANV_SUPPORT_GFX350)
++#define ANV_GENX_PRIMARY(thing) gfx35_##thing
++#endif
++
++#if defined(ANV_SUPPORT_GFX90)
++#define ANV_GENX_CASE_90(thing) case 90: genX_thing = &gfx9_##thing; break;
++#else
++#define ANV_GENX_CASE_90(thing)
++#endif
++#if defined(ANV_SUPPORT_GFX110)
++#define ANV_GENX_CASE_110(thing) case 110: genX_thing = &gfx11_##thing; break;
++#else
++#define ANV_GENX_CASE_110(thing)
++#endif
++#if defined(ANV_SUPPORT_GFX120)
++#define ANV_GENX_CASE_120(thing) case 120: genX_thing = &gfx12_##thing; break;
++#else
++#define ANV_GENX_CASE_120(thing)
++#endif
++#if defined(ANV_SUPPORT_GFX125)
++#define ANV_GENX_CASE_125(thing) case 125: genX_thing = &gfx125_##thing; break;
++#else
++#define ANV_GENX_CASE_125(thing)
++#endif
++#if defined(ANV_SUPPORT_GFX200)
++#define ANV_GENX_CASE_200(thing) case 200: genX_thing = &gfx20_##thing; break;
++#else
++#define ANV_GENX_CASE_200(thing)
++#endif
++#if defined(ANV_SUPPORT_GFX300)
++#define ANV_GENX_CASE_300(thing) case 300: genX_thing = &gfx30_##thing; break;
++#else
++#define ANV_GENX_CASE_300(thing)
++#endif
++#if defined(ANV_SUPPORT_GFX350)
++#define ANV_GENX_CASE_350(thing) case 350: genX_thing = &gfx35_##thing; break;
++#else
++#define ANV_GENX_CASE_350(thing)
++#endif
++
++#define anv_genX(devinfo, thing) ({                   \
++   __typeof(&ANV_GENX_PRIMARY(thing)) genX_thing;      \
++   switch ((devinfo)->verx10) {                       \
++   ANV_GENX_CASE_90(thing)                            \
++   ANV_GENX_CASE_110(thing)                           \
++   ANV_GENX_CASE_120(thing)                           \
++   ANV_GENX_CASE_125(thing)                           \
++   ANV_GENX_CASE_200(thing)                           \
++   ANV_GENX_CASE_300(thing)                           \
++   ANV_GENX_CASE_350(thing)                           \
++   default:                                           \
++      UNREACHABLE("Unknown hardware generation");    \
++   }                                                  \
++   genX_thing;                                        \
+ })
+ 
+ /* Gen-specific function declarations */
+--- a/src/intel/vulkan/layers/anv_furmark.c
++++ b/src/intel/vulkan/layers/anv_furmark.c
+@@ -49,12 +49,16 @@
+    }
+ 
+    switch (devinfo->verx10) {
++#if defined(ANV_SUPPORT_GFX90)
+    case 90:
+       gfx9_CmdPipelineBarrier2(commandBuffer, pDependencyInfo);
+       break;
++#endif
++#if defined(ANV_SUPPORT_GFX110)
+    case 110:
+       gfx11_CmdPipelineBarrier2(commandBuffer, pDependencyInfo);
+       break;
++#endif
+    default:
+       UNREACHABLE("Should not happen");
+    }
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -8,6 +8,11 @@
+   sse2_args,
+   soong_compat_c_args,
+ ]
++
++# Shared ANV code dispatches to per-generation implementations at runtime.
++foreach _gfx_ver : anv_gfx_versions
++  anv_flags += '-DANV_SUPPORT_GFX@0@'.format(_gfx_ver)
++endforeach
+ 
+ anv_cpp_flags = [
+   soong_compat_cpp_args,
+@@ -21,6 +26,8 @@
+     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
+     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'anv',
+     '--beta', with_vulkan_beta.to_string(),
++    # Shared application workarounds still reference entrypoints for other
++    # generations. Keep their weak declarations while filtering HW libraries.
+     '--device-prefix', 'gfx9',
+     '--device-prefix', 'gfx11',
+     '--device-prefix', 'gfx12',
+@@ -145,7 +152,7 @@
+   )
+ endif
+ 
+-foreach _gfx_ver : ['90', '110', '120', '125', '200', '300', '350']
++foreach _gfx_ver : anv_gfx_versions
+   libanv_per_hw_ver_libs += static_library(
+     'anv_per_hw_ver@0@'.format(_gfx_ver),
+     [anv_per_hw_ver_files, anv_entrypoints[0]] + bvh_spv,

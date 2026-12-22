@@ -1,0 +1,153 @@
+--- a/src/intel/compiler/brw/brw_compiler.h
++++ b/src/intel/compiler/brw/brw_compiler.h
+@@ -90,6 +90,12 @@
+     * platforms that support DPAS for testing purposes.
+     */
+    bool lower_dpas;
++
++   /**
++    * Emit uncompacted instructions for consumers that require fixed-size
++    * instruction records.
++    */
++   bool disable_compaction;
+ 
+    /**
+     * This can be set to use an "optimistic" SIMD heuristic that
+--- a/src/intel/compiler/brw/brw_compiler.c
++++ b/src/intel/compiler/brw/brw_compiler.c
+@@ -269,6 +269,8 @@
+    bits++;
+    insert_u64_bit(&config, compiler->lower_dpas);
+    bits++;
++   insert_u64_bit(&config, compiler->disable_compaction);
++   bits++;
+    insert_u64_bit(&config, compiler->optimistic_simd_heuristic);
+    bits++;
+ 
+--- a/src/intel/compiler/brw/brw_to_binary.cpp
++++ b/src/intel/compiler/brw/brw_to_binary.cpp
+@@ -2181,7 +2181,8 @@
+ 
+    gen_encode_params enc_params = {
+       .devinfo = devinfo,
+-      .compact_all = !INTEL_DEBUG(DEBUG_NO_COMPACTION),
++      .compact_all = !INTEL_DEBUG(DEBUG_NO_COMPACTION) &&
++                     !compiler->disable_compaction,
+       .use_efficient_64bit = params->key->use_efficient_64bit,
+ 
+       /* Will explicitly call validation later. */
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -7553,6 +7553,8 @@
+ void anv_oag_resolve_all_pools(struct anv_device *device);
+ 
+ void anv_physical_device_init_va_ranges(struct anv_physical_device *device);
++void anv_apply_renkuos_compiler_overrides(
++   struct brw_compiler *compiler, const struct intel_device_info *info);
+ void anv_physical_device_init_perf(struct anv_physical_device *device, int fd);
+ void anv_device_perf_init(struct anv_device *device);
+ void anv_device_perf_finish(struct anv_device *device);
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -2786,6 +2786,17 @@
+ #endif
+ }
+ 
++void
++anv_apply_renkuos_compiler_overrides(struct brw_compiler *compiler,
++                                     const struct intel_device_info *info)
++{
++   /* The RenkuOS GFX120 shader policy accepts fixed-size, uncompacted
++    * instructions. Other KMDs and GPU generations retain Mesa's default.
++    */
++   compiler->disable_compaction =
++      info->kmd_type == INTEL_KMD_TYPE_RENKUOS && info->verx10 == 120;
++}
++
+ static void
+ anv_physical_device_free_disk_cache(struct anv_physical_device *device)
+ {
+@@ -3244,6 +3255,7 @@
+       result = vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+       goto fail_drirc;
+    }
++   anv_apply_renkuos_compiler_overrides(device->compiler, &device->info);
+    device->compiler->shader_debug_log = compiler_debug_log;
+    device->compiler->shader_perf_log = compiler_perf_log;
+    device->compiler->spilling_rate = device->drirc.debug.shader_spilling_rate;
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -416,6 +416,7 @@
+     'tests/block_pool_max_size.c',
+     'tests/shader_heap_small_allocs.c',
+     'tests/anv_kmd_backend_lifecycle_test.c',
++    'tests/anv_renkuos_compiler_config_test.c',
+   )
+ 
+   if host_machine.system() == 'haiku'
+--- a/src/intel/vulkan/tests/anv_tests.cpp
++++ b/src/intel/vulkan/tests/anv_tests.cpp
+@@ -26,6 +26,9 @@
+ ANV_C_TEST(KmdBackend, DeviceAndQueueLifecycle,
+            anv_kmd_backend_lifecycle_test);
+ 
++ANV_C_TEST(RenkuOS, Gfx120NoCompactionPolicy,
++           anv_renkuos_compiler_config_test);
++
+ #ifdef ANV_USE_RENKUOS_DISCOVERY
+ ANV_C_TEST(RenkuOS, NativeDiscoveryGate, anv_renkuos_discovery_test);
+ ANV_C_TEST(RenkuOS, NativeBackend, anv_renkuos_backend_test);
+--- /dev/null
++++ b/src/intel/vulkan/tests/anv_renkuos_compiler_config_test.c
+@@ -0,0 +1,51 @@
++/*
++ * Copyright © 2026 RenkuOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_private.h"
++#include "test_common.h"
++
++void anv_renkuos_compiler_config_test(void);
++
++static bool
++compiler_disables_compaction(enum intel_kmd_type kmd, int verx10)
++{
++   struct intel_device_info info = {
++      .kmd_type = kmd,
++      .ver = verx10 / 10,
++      .verx10 = verx10,
++      .no_jay = true,
++   };
++   struct brw_compiler compiler = {
++      .devinfo = &info,
++   };
++
++   anv_apply_renkuos_compiler_overrides(&compiler, &info);
++   return compiler.disable_compaction;
++}
++
++void
++anv_renkuos_compiler_config_test(void)
++{
++   ASSERT(compiler_disables_compaction(INTEL_KMD_TYPE_RENKUOS, 120));
++   ASSERT(!compiler_disables_compaction(INTEL_KMD_TYPE_I915, 120));
++   ASSERT(!compiler_disables_compaction(INTEL_KMD_TYPE_XE, 120));
++   ASSERT(!compiler_disables_compaction(INTEL_KMD_TYPE_STUB, 120));
++   ASSERT(!compiler_disables_compaction(INTEL_KMD_TYPE_RENKUOS, 125));
++
++   struct intel_device_info info = {
++      .kmd_type = INTEL_KMD_TYPE_RENKUOS,
++      .ver = 12,
++      .verx10 = 120,
++      .no_jay = true,
++   };
++   struct brw_compiler compiler = {
++      .devinfo = &info,
++   };
++   const uint64_t default_config = brw_get_compiler_config_value(&compiler);
++
++   anv_apply_renkuos_compiler_overrides(&compiler, &info);
++   ASSERT(compiler.disable_compaction);
++   ASSERT(brw_get_compiler_config_value(&compiler) != default_config);
++}

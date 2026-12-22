@@ -1,0 +1,103 @@
+--- a/src/intel/vulkan/anv_shader.c
++++ b/src/intel/vulkan/anv_shader.c
+@@ -42,7 +42,7 @@
+    }
+
+    if (device->shader_dump.upload_capture_only)
+-      fprintf(stderr, "RENKUOS_ANV_PATCH_0068_UPLOAD_ONLY_CAPTURE\n");
++      fprintf(stderr, "RENKUOS_ANV_PATCH_0068_UPLOAD_ONLY_CAPTURE\nRENKUOS_ANV_PATCH_0070_INTERNAL_FS_UPLOAD\n");
+
+    return VK_SUCCESS;
+ }
+@@ -172,13 +172,15 @@
+  * This is diagnostic-only, bounded, and enabled only with ANV_DEBUG=shader-dump.
+  */
+ static void
+-anv_device_dump_shader_upload(struct anv_device *device,
+-                              struct anv_shader *shader,
+-                              const void *code)
+-{
+-   const uint32_t size = shader->prog_data->program_size;
++anv_device_dump_shader_upload_data(struct anv_device *device,
++                                   mesa_shader_stage stage,
++                                   uint64_t source_hash,
++                                   uint64_t shader_heap_gpu_va,
++                                   uint32_t size,
++                                   const void *code)
++{
+    const uint32_t max_shader_bytes = 4 * 1024 * 1024;
+-   const uint32_t max_capture_count = 32;
++   const uint32_t max_capture_count = 64;
+    const uint64_t max_total_bytes = 32 * 1024 * 1024;
+
+    if (device->shader_dump.upload_capture_only) {
+@@ -224,9 +226,8 @@
+    char filename[100];
+    snprintf(filename, sizeof(filename),
+             "0x%016"PRIx64"-%s-u%016"PRIx64"-n%u.bin",
+-            shader->prog_data->source_hash,
+-            _mesa_shader_stage_to_abbrev(shader->vk.stage),
+-            device->shader_heap.va_range.addr + shader->kernel.offset, size);
++            source_hash, _mesa_shader_stage_to_abbrev(stage),
++            shader_heap_gpu_va, size);
+    const bool written = debug_archiver_try_write_file(
+       device->shader_dump.archive, filename, code, size);
+    if (written) {
+@@ -237,6 +238,35 @@
+       device->shader_dump.upload_capture_write_errors++;
+    }
+    simple_mtx_unlock(&device->shader_dump.mutex);
++}
++
++static void
++anv_device_dump_shader_upload(struct anv_device *device,
++                              struct anv_shader *shader,
++                              const void *code)
++{
++   anv_device_dump_shader_upload_data(device, shader->vk.stage,
++      shader->prog_data->source_hash,
++      device->shader_heap.va_range.addr + shader->kernel.offset,
++      shader->prog_data->program_size, code);
++}
++
++void
++anv_device_dump_internal_shader_upload(struct anv_device *device,
++                                       struct anv_shader_internal *shader)
++{
++   /* Internal kernels include BLORP clear shaders. Capture them only in the
++    * explicit upload-only mode so ordinary shader-dump behavior is unchanged.
++    */
++   if (!device->shader_dump.upload_capture_only || shader == NULL)
++      return;
++   if (shader->stage != MESA_SHADER_FRAGMENT)
++      return;
++
++   anv_device_dump_shader_upload_data(device, shader->stage,
++      shader->prog_data->source_hash,
++      device->shader_heap.va_range.addr + shader->kernel.offset,
++      shader->kernel_size, shader->code);
+ }
+
+ static void
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -2013,6 +2013,9 @@
+
+ struct anv_shader_upload_params;
+
++void anv_device_dump_internal_shader_upload(struct anv_device *device,
++                                            struct anv_shader_internal *shader);
++
+ struct anv_shader_internal *
+ anv_device_upload_kernel(struct anv_device *device,
+                          struct vk_pipeline_cache *cache,
+--- a/src/intel/vulkan/anv_pipeline_cache.c
++++ b/src/intel/vulkan/anv_pipeline_cache.c
+@@ -150,6 +150,7 @@
+
+    anv_shader_heap_upload(&device->shader_heap, shader->kernel,
+                           shader->code, kernel_size);
++   anv_device_dump_internal_shader_upload(device, shader);
+
+    return shader;
+ }

@@ -1,0 +1,136 @@
+From: RenkuOS native Vulkan work
+Subject: anv: bind RenkuOS BOs into the native PPGTT
+
+Connect ANV's ordinary BO binding callbacks to the render-device VM ABI.
+The kernel still keeps each root private and exposes no queue, so this
+does not enable Vulkan device enumeration or sparse binding.
+
+diff --git a/src/intel/vulkan/renkuos/anv_kmd_backend.c b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -140,6 +140,75 @@
+    return (void *)(uintptr_t)request.address;
+ }
+ 
++static VkResult
++renkuos_vm_bind(struct anv_device *device,
++                struct anv_sparse_submission *submit,
++                enum anv_vm_bind_flags flags)
++{
++   (void)device;
++   (void)submit;
++   (void)flags;
++
++   /* Sparse resource binds are not implemented by the native kernel ABI. */
++   return VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++static VkResult
++renkuos_vm_bind_bo(struct anv_device *device, struct anv_bo *bo)
++{
++   if (device == NULL || bo == NULL)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   /* The zero address represents ANV's unallocated/special BO case. */
++   if (bo->gem_handle == 0 || bo->offset == 0)
++      return VK_SUCCESS;
++
++   const uint64_t gpu_address =
++      bo->offset & ((UINT64_C(1) << 48) - 1);
++   if ((gpu_address & 4095) != 0 || bo->actual_size == 0 ||
++       (bo->actual_size & 4095) != 0)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   struct intel_render_vm_bind request = {
++      .struct_size = sizeof(request),
++      .abi_version = INTEL_RENDER_ABI_VERSION_1,
++      .flags = INTEL_RENDER_VM_BIND_WRITABLE,
++      .handle = bo->gem_handle,
++      .gpu_address = gpu_address,
++   };
++   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_VM_BIND,
++                           &request, sizeof(request));
++   if (status == B_NO_MEMORY) {
++      struct intel_render_buffer_reference cleanup = {
++         .struct_size = sizeof(cleanup),
++         .abi_version = INTEL_RENDER_ABI_VERSION_1,
++         .handle = bo->gem_handle,
++      };
++      ioctl(device->fd, INTEL_RENDER_IOCTL_VM_UNBIND,
++            &cleanup, sizeof(cleanup));
++   }
++   return status == B_OK ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
++}
++
++static VkResult
++renkuos_vm_unbind_bo(struct anv_device *device, struct anv_bo *bo)
++{
++   if (device == NULL || bo == NULL)
++      return VK_ERROR_DEVICE_LOST;
++
++   if (bo->gem_handle == 0 || bo->offset == 0)
++      return VK_SUCCESS;
++
++   struct intel_render_buffer_reference request = {
++      .struct_size = sizeof(request),
++      .abi_version = INTEL_RENDER_ABI_VERSION_1,
++      .handle = bo->gem_handle,
++   };
++   status_t status = ioctl(device->fd, INTEL_RENDER_IOCTL_VM_UNBIND,
++                           &request, sizeof(request));
++   return status == B_OK ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
++}
++
+ static uint32_t
+ renkuos_bo_alloc_flags_to_bo_flags(struct anv_device *device,
+                                    enum anv_bo_alloc_flags alloc_flags)
+@@ -159,7 +219,12 @@
+        backend->bo_alloc_flags_to_bo_flags == NULL)
+       return 0;
+ 
+-   return ANV_RENKUOS_BACKEND_OBJECTS;
++   uint32_t operations = ANV_RENKUOS_BACKEND_OBJECTS;
++   if (backend->vm_bind != NULL && backend->vm_bind_bo != NULL &&
++       backend->vm_unbind_bo != NULL)
++      operations |= ANV_RENKUOS_BACKEND_VM;
++
++   return operations;
+ }
+ 
+ const struct anv_kmd_backend *
+@@ -171,6 +236,9 @@
+       .gem_close = renkuos_gem_close,
+       .gem_mmap = renkuos_gem_mmap,
+       .bo_alloc_flags_to_bo_flags = renkuos_bo_alloc_flags_to_bo_flags,
++      .vm_bind = renkuos_vm_bind,
++      .vm_bind_bo = renkuos_vm_bind_bo,
++      .vm_unbind_bo = renkuos_vm_unbind_bo,
+    };
+ 
+    return &backend;
+diff --git a/src/intel/vulkan/tests/anv_renkuos_backend_test.c b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+--- a/src/intel/vulkan/tests/anv_renkuos_backend_test.c
++++ b/src/intel/vulkan/tests/anv_renkuos_backend_test.c
+@@ -25,1 +25,3 @@
+-   ASSERT(backend->vm_bind_bo == NULL);
++   ASSERT(backend->vm_bind != NULL);
++   ASSERT(backend->vm_bind_bo != NULL);
++   ASSERT(backend->vm_unbind_bo != NULL);
+@@ -28,4 +30,4 @@
+    ASSERT(anv_renkuos_backend_operation_mask() ==
+-          ANV_RENKUOS_BACKEND_OBJECTS);
++          (ANV_RENKUOS_BACKEND_OBJECTS | ANV_RENKUOS_BACKEND_VM));
+ 
+    const enum anv_bo_alloc_flags shader_heap_flags =
+diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -1610,6 +1610,8 @@
+ 
+    /* KMD alignment requirement */
+    align = MAX2(align, device->physical->info.mem_alignment);
++   if (device->info->kmd_type == INTEL_KMD_TYPE_RENKUOS)
++      align = MAX2(align, 4096);
+ 
+    /* Opportunistically align addresses to 2Mb when above 1Mb. We do this
+     * because this gives an opportunity for the kernel to use Transparent Huge

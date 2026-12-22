@@ -1,0 +1,69 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+if [ "$#" -ne 3 ]; then
+	echo "Usage: $0 <package-tool> <libvulkan.so.1.4.363> <output-dir>" >&2
+	exit 2
+fi
+
+package_tool=$1
+loader_library=$2
+output_dir=$3
+repository_root=$(cd "$(dirname "$0")/../.." && pwd)
+temporary_dir=$(mktemp -d)
+trap 'rm -rf "$temporary_dir"' EXIT
+
+if [ ! -f "$loader_library" ]; then
+	echo "Missing Vulkan loader library: $loader_library" >&2
+	exit 1
+fi
+
+contents_dir="$temporary_dir/contents"
+mkdir -p "$contents_dir/lib"
+install -m 0755 "$loader_library" "$contents_dir/lib/libvulkan.so.1.4.363"
+ln -s libvulkan.so.1.4.363 "$contents_dir/lib/libvulkan.so.1"
+ln -s libvulkan.so.1 "$contents_dir/lib/libvulkan.so"
+
+sed \
+	-e 's/%HAIKU_VERSION%/1.4.363-1/g' \
+	-e 's/%HAIKU_PACKAGING_ARCH%/x86_64/g' \
+	"$repository_root/src/data/package_infos/any/vulkan_loader" \
+	> "$temporary_dir/PackageInfo"
+
+package_path="$temporary_dir/vulkan_loader.hpkg"
+"$package_tool" create -q -9 -i "$temporary_dir/PackageInfo" \
+	-C "$contents_dir" "$package_path"
+"$package_tool" list -p "$package_path" > "$temporary_dir/entries"
+
+for entry in \
+	"lib/libvulkan.so" \
+	"lib/libvulkan.so.1" \
+	"lib/libvulkan.so.1.4.363"; do
+	if ! grep -Fxq "$entry" "$temporary_dir/entries"; then
+		echo "Package is missing expected entry: $entry" >&2
+		exit 1
+	fi
+done
+
+if grep -Fxq "data/vulkan/icd.d/intel_icd.x86_64.json" \
+	"$temporary_dir/entries"; then
+	echo "Loader package must not contain the Mesa ANV ICD manifest." >&2
+	exit 1
+fi
+
+mkdir -p "$temporary_dir/extracted"
+"$package_tool" extract -C "$temporary_dir/extracted" "$package_path"
+test "$(readlink "$temporary_dir/extracted/lib/libvulkan.so.1")" = \
+	libvulkan.so.1.4.363
+test "$(readlink "$temporary_dir/extracted/lib/libvulkan.so")" = \
+	libvulkan.so.1
+if [ -e "$temporary_dir/extracted/data/vulkan/icd.d/intel_icd.x86_64.json" ]; then
+	echo "Loader package extracted the Mesa ANV ICD manifest." >&2
+	exit 1
+fi
+
+mkdir -p "$output_dir"
+cp "$package_path" "$output_dir/vulkan_loader.hpkg"
+sha256sum "$output_dir/vulkan_loader.hpkg"

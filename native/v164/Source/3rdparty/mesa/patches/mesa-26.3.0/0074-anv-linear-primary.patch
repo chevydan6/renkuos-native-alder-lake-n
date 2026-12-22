@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: MIT
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -47,6 +47,6 @@
+ }
+
+-bool
+-anv_renkuos_prepare_queue_submit(uint64_t queue_handle,
++static bool
++renkuos_prepare_submit(bool extended, uint64_t queue_handle,
+                                  uint64_t command_buffer_handle,
+                                  uint64_t command_buffer_size,
+@@ -61,5 +61,6 @@
+        command_offset > INTEL_RENDER_MAX_BUFFER_SIZE ||
+        (command_offset & 7) != 0 || command_size == 0 ||
+-       command_size > INTEL_RENDER_MAX_COMMAND_SIZE ||
++       command_size > (extended ? INTEL_RENDER_MAX_LINEAR_PRIMARY_SIZE :
++                                  INTEL_RENDER_MAX_COMMAND_SIZE) ||
+        (command_size & 3) != 0 ||
+        command_offset > command_buffer_size ||
+@@ -77,4 +78,17 @@
+    };
+    return true;
++}
++
++bool
++anv_renkuos_prepare_queue_submit(uint64_t queue_handle,
++                                 uint64_t command_buffer_handle,
++                                 uint64_t command_buffer_size,
++                                 uint64_t command_offset,
++                                 uint64_t command_size,
++                                 struct intel_render_queue_submit *request)
++{
++   return renkuos_prepare_submit(false, queue_handle, command_buffer_handle,
++                                  command_buffer_size, command_offset,
++                                  command_size, request);
+ }
+
+@@ -434,5 +448,6 @@
+ static VkResult
+ renkuos_queue_submit(struct anv_queue *queue, struct anv_bo *bo,
+-                     uint64_t command_offset, uint64_t command_size)
++                     uint64_t command_offset, uint64_t command_size,
++                      bool linear_primary)
+ {
+    if (queue == NULL || queue->device == NULL ||
+@@ -441,5 +456,8 @@
+
+    struct intel_render_queue_submit request;
+-   if (!anv_renkuos_prepare_queue_submit(queue->renkuos_queue_handle,
++   const bool extended = linear_primary && command_size > INTEL_RENDER_MAX_COMMAND_SIZE;
++   if (linear_primary && !queue->device->physical->renkuos_private_rcs)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   if (!renkuos_prepare_submit(extended, queue->renkuos_queue_handle,
+                                          bo->gem_handle, bo->size,
+                                          command_offset, command_size,
+@@ -463,4 +481,5 @@
+       .struct_size = sizeof(scratch_request),
+       .abi_version = request.abi_version,
++      .flags = extended ? INTEL_RENDER_SCRATCH_LINEAR_PRIMARY : 0,
+       .queue_handle = request.queue_handle,
+       .command_buffer_handle = request.command_buffer_handle,
+@@ -599,4 +618,93 @@
+ }
+
++/* ANV extends the main batch only between packets, reserving three
++ * dwords for each first-level PPGTT link. Join those owned runs in one
++ * coherent pool BO, without modifying the executable command buffer.
++ * The owner snapshots and decodes the entire result before it can run.
++ */
++static VkResult
++renkuos_linear_primary(struct anv_cmd_buffer *cmd, struct anv_bo **out,
++                       uint32_t *out_size)
++{
++   struct anv_batch_bo *parts[16];
++   unsigned count = 0;
++   uint32_t total = 0;
++   *out = NULL;
++   *out_size = 0;
++   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++       cmd->exec_mode != ANV_CMD_BUFFER_EXEC_MODE_PRIMARY ||
++       cmd->device->physical->uses_relocs ||
++       cmd->generation.ring_bo || !list_is_empty(&cmd->generation.batch_bos))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   list_for_each_entry(struct anv_batch_bo, part, &cmd->batch_bos, link) {
++      const struct anv_bo *bo = part->bo;
++      if (count == ARRAY_SIZE(parts) || !bo || !bo->map || !bo->gem_handle ||
++          !bo->offset || (bo->offset & 7) || part->chained ||
++          part->length < 8 || (part->length & 3) || part->length > bo->size ||
++          part->length > INTEL_RENDER_MAX_LINEAR_PRIMARY_SIZE - total)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++      for (unsigned i = 0; i < count; i++) {
++         const struct anv_bo *prev = parts[i]->bo;
++         if (prev->gem_handle == bo->gem_handle || prev->offset == bo->offset)
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++      }
++      parts[count++] = part;
++      total += part->length;
++   }
++   if (count < 2 || total != cmd->total_batch_size)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   const struct anv_batch_bo *tail = parts[count - 1];
++   const uint8_t *end = (const uint8_t *)tail->bo->map + tail->length;
++   uint32_t terminator;
++   memcpy(&terminator, end - 4, sizeof(terminator));
++   if ((tail->length & 7) || cmd->batch.start_addr.bo != tail->bo ||
++       cmd->batch.start_addr.offset || cmd->batch.start != tail->bo->map ||
++       cmd->batch.next != end || (const void *)cmd->batch_end != end - 4 ||
++       terminator != UINT32_C(0x05000000))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   for (unsigned i = 0; i + 1 < count; i++) {
++      const struct anv_batch_bo *part = parts[i];
++      if (part->length < 16)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++      uint32_t link[3];
++      memcpy(link, (const uint8_t *)part->bo->map + part->length - sizeof(link),
++             sizeof(link));
++      uint64_t next = parts[i + 1]->bo->offset;
++      if (link[0] != UINT32_C(0x18800101) ||
++          ((uint64_t)link[2] << 32 | link[1]) != intel_canonical_address(next))
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++   }
++
++   struct anv_bo *linear = NULL;
++   VkResult result = anv_bo_pool_alloc(&cmd->device->batch_bo_pool, total, &linear);
++   if (result != VK_SUCCESS)
++      return result;
++   if (!linear->map || !linear->gem_handle || linear->size < total) {
++      anv_bo_pool_free(&cmd->device->batch_bo_pool, linear);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   uint8_t *dst = linear->map;
++   uint32_t used = 0;
++   for (unsigned i = 0; i < count; i++) {
++      const struct anv_batch_bo *part = parts[i];
++      uint32_t bytes = part->length - (i + 1 < count ? 12 : 0);
++      memcpy(dst + used, part->bo->map, bytes);
++      used += bytes;
++      /* Align the next run as it was at BO offset zero. MI_NOOP has
++       * no synchronization or state effects. Never pad after the BBE. */
++      if (used & 7) {
++         memset(dst + used, 0, 4);
++         used += 4;
++      }
++   }
++   *out = linear;
++   *out_size = used;
++   return VK_SUCCESS;
++}
++
++
+ static VkResult
+ renkuos_queue_exec_locked(struct anv_queue *queue, uint32_t wait_count,
+@@ -637,5 +745,7 @@
+          return VK_ERROR_FEATURE_NOT_PRESENT;
+
+-      if (!list_is_singular(&cmd_buffer->batch_bos)) {
++      if (list_is_empty(&cmd_buffer->batch_bos) ||
++          (!list_is_singular(&cmd_buffer->batch_bos) &&
++           !queue->device->physical->renkuos_private_rcs)) {
+          /* Record the backend decision before the common Vulkan queue
+           * converts a failed submission into device loss. The ANV byte
+@@ -661,8 +771,26 @@
+          return VK_ERROR_FEATURE_NOT_PRESENT;
+
+-      uint64_t command_size = cmd_buffer->batch.next - cmd_buffer->batch.start;
+-      result = renkuos_queue_submit(queue, cmd_buffer->batch.start_addr.bo,
+-                                    cmd_buffer->batch.start_addr.offset,
+-                                    command_size);
++      if (list_is_singular(&cmd_buffer->batch_bos)) {
++         uint64_t command_size = cmd_buffer->batch.next - cmd_buffer->batch.start;
++         result = renkuos_queue_submit(queue, cmd_buffer->batch.start_addr.bo,
++                                       cmd_buffer->batch.start_addr.offset,
++                                       command_size, false);
++      } else {
++         if (cmd_buffer->device != queue->device)
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++         struct anv_bo *linear;
++         uint32_t bytes;
++         result = renkuos_linear_primary(cmd_buffer, &linear, &bytes);
++         if (result == VK_SUCCESS) {
++            result = renkuos_queue_submit(queue, linear, 0, bytes, true);
++            /* The owner copies the entire stream synchronously. Execution
++             * and error retirement use only the owner's immutable image. */
++            anv_bo_pool_free(&queue->device->batch_bo_pool, linear);
++         }
++         if (debug_get_bool_option("RENKUOS_ANV_TRACE", false))
++            fprintf(stderr, "RenkuOS ANV linear batch_bos=%u bytes=%u result=%d"
++                            " RENKUOS_ANV_PATCH_0074_LINEAR_PRIMARY\n",
++                    list_length(&cmd_buffer->batch_bos), bytes, (int)result);
++      }
+       if (result != VK_SUCCESS)
+          return result;
+@@ -710,5 +838,5 @@
+    result = renkuos_queue_submit(queue, submit->batch.start_addr.bo,
+                                  submit->batch.start_addr.offset,
+-                                 submit->batch.next - submit->batch.start);
++                                 submit->batch.next - submit->batch.start, false);
+    if (result != VK_SUCCESS)
+       return result;

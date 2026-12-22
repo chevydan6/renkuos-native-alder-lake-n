@@ -1,0 +1,27 @@
+--- a/src/intel/mda/debug_archiver.c
++++ b/src/intel/mda/debug_archiver.c
+@@ -84,15 +84,22 @@
+    const char *output_dir = debug_get_option_mda_output_dir();
+    const char *prefix     = debug_get_option_mda_prefix();
+ 
++   const bool output_dir_is_explicit = output_dir && *output_dir;
+    if (!output_dir || !*output_dir) {
+       const char *process_name = util_get_process_name();
+       if (!process_name || !*process_name)
+          process_name = "unknown_process";
+ 
+       output_dir = ralloc_asprintf(da, "./%s_%d_mda", process_name, getpid());
+    }
+ 
+    if (!ensure_output_dir(output_dir)) {
++      if (output_dir_is_explicit) {
++         fprintf(stderr, "RENKUOS_ANV_PATCH_0067_EXPLICIT_MDA_DIR: cannot create %s\n",
++                 output_dir);
++         ralloc_free(da);
++         return NULL;
++      }
+       /* Fallback to current directory on failure. */
+       output_dir = ".";
+    }
+ 
+    if (prefix) {

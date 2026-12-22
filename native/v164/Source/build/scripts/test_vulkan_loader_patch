@@ -1,0 +1,45 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+	echo "Usage: $0 <pinned-vulkan-loader-source-repo>" >&2
+	exit 2
+fi
+
+source_repository=$1
+expected_commit=9e9518d2cf00054a220ae1a40f4406804b420ef5
+repository_root=$(cd "$(dirname "$0")/../.." && pwd)
+patch_file="$repository_root/3rdparty/vulkan-loader/patches/1.4.363/0001-haiku-core-runtime.patch"
+actual_commit=$(git -C "$source_repository" rev-parse HEAD)
+if [ "$actual_commit" != "$expected_commit" ]; then
+	echo "Expected Vulkan-Loader commit $expected_commit, found $actual_commit" >&2
+	exit 1
+fi
+if grep -nE '^ +$' "$patch_file"; then
+	echo "Vulkan loader patch contains whitespace-only unified-diff lines." >&2
+	exit 1
+fi
+
+temporary_directory=$(mktemp -d)
+trap 'rm -rf "$temporary_directory"' EXIT
+git -C "$source_repository" archive --format=tar "$expected_commit" \
+	| tar -xf - -C "$temporary_directory"
+
+(
+	cd "$temporary_directory"
+	git apply --unidiff-zero --check --whitespace=error -p1 "$patch_file"
+	git apply --unidiff-zero --whitespace=error -p1 "$patch_file"
+)
+
+if ! grep -Fq 'Haiku build: native window-system integration is not configured' \
+	"$temporary_directory/CMakeLists.txt"; then
+	echo "Vulkan loader Haiku patch did not modify the extracted source." >&2
+	exit 1
+fi
+if ! grep -Fq 'defined(__OpenBSD__) || defined(__HAIKU__)' \
+	"$temporary_directory/loader/loader_environment.c"; then
+	echo "Vulkan loader Haiku identity-check patch was not applied." >&2
+	exit 1
+fi

@@ -1,0 +1,265 @@
+--- a/meson.options
++++ b/meson.options
+@@ -8,0 +9,7 @@
++)
++
++option(
++  'renkuos-private-headers',
++  type : 'string',
++  value : '',
++  description : 'Path containing RenkuOS private graphics UAPI headers',
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -263,0 +264,12 @@
++if host_machine.system() == 'haiku'
++  renkuos_private_headers = get_option('renkuos-private-headers')
++  if renkuos_private_headers == ''
++    error('Haiku ANV requires -Drenkuos-private-headers=<RenkuOS private header directory>')
++  endif
++  anv_flags += [
++    '-DANV_USE_RENKUOS_DISCOVERY',
++    '-I' + renkuos_private_headers,
++  ]
++  libanv_files += files('anv_renkuos_discovery.c')
++endif
++
+@@ -391,0 +404,4 @@
++
++  if host_machine.system() == 'haiku'
++    files_anv_tests += files('tests/anv_renkuos_discovery_test.c')
++  endif
+--- a/src/intel/vulkan/anv_instance.c
++++ b/src/intel/vulkan/anv_instance.c
+@@ -123,0 +124,3 @@
++#ifdef ANV_USE_RENKUOS_DISCOVERY
++   instance->vk.physical_devices.enumerate = anv_renkuos_enumerate;
++#else
+@@ -124,0 +128 @@
++#endif
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -1830,0 +1831,3 @@
++#ifdef ANV_USE_RENKUOS_DISCOVERY
++VkResult anv_renkuos_enumerate(struct vk_instance *vk_instance);
++#endif
+--- /dev/null
++++ b/src/intel/vulkan/anv_renkuos_discovery.c
+@@ -0,0 +1,83 @@
++/* Copyright © 2026 RenkuOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_renkuos_discovery.h"
++
++#ifdef ANV_USE_RENKUOS_DISCOVERY
++
++#include "anv_private.h"
++
++#include <dirent.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include <SupportDefs.h>
++
++#define ANV_RENKUOS_DEVICE_DIRECTORY "/dev/gpu"
++#define ANV_RENKUOS_NODE_PREFIX "intel_render_"
++
++/*
++ * This stage only connects discovery. The kernel query currently reports no
++ * rendering operations, and ANV has no native object/VM/queue/sync backend.
++ * Keep the ICD enumerating successfully while refusing to manufacture a
++ * Vulkan physical device from a discovery-only node.
++ */
++VkResult
++anv_renkuos_enumerate(struct vk_instance *vk_instance)
++{
++   (void)vk_instance;
++
++   DIR *directory = opendir(ANV_RENKUOS_DEVICE_DIRECTORY);
++   if (directory == NULL)
++      return VK_SUCCESS;
++
++   struct dirent *entry;
++   while ((entry = readdir(directory)) != NULL) {
++      if (strncmp(entry->d_name, ANV_RENKUOS_NODE_PREFIX,
++                  sizeof(ANV_RENKUOS_NODE_PREFIX) - 1) != 0)
++         continue;
++
++      char path[256];
++      int length = snprintf(path, sizeof(path), "%s/%s",
++                            ANV_RENKUOS_DEVICE_DIRECTORY, entry->d_name);
++      if (length < 0 || (size_t)length >= sizeof(path))
++         continue;
++
++      int fd = open(path, O_RDWR);
++      if (fd < 0)
++         continue;
++
++      struct intel_render_device_info info = {
++         .struct_size = sizeof(info),
++         .abi_version = INTEL_RENDER_ABI_VERSION_1,
++      };
++      status_t status = ioctl(fd, INTEL_RENDER_IOCTL_QUERY_DEVICE,
++                              &info, sizeof(info));
++      close(fd);
++
++      /*
++       * No native backend operations are wired yet. Passing zero prevents
++       * ANV from exposing this node even if a newer kernel advertises services.
++       * The native KMD implementation will supply this mask when it exists.
++       */
++      if (status == B_OK &&
++          anv_renkuos_device_can_create_vulkan(&info, 0)) {
++         /*
++          * The native backend operation mask is currently zero. This is a
++          * fail-closed guard until physical-device creation is wired through
++          * that backend.
++          */
++         closedir(directory);
++         return VK_ERROR_INCOMPATIBLE_DRIVER;
++      }
++   }
++
++   closedir(directory);
++   return VK_SUCCESS;
++}
++
++#endif
+--- /dev/null
++++ b/src/intel/vulkan/anv_renkuos_discovery.h
+@@ -0,0 +1,56 @@
++/* Copyright © 2026 RenkuOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef ANV_RENKUOS_DISCOVERY_H
++#define ANV_RENKUOS_DISCOVERY_H
++
++#include <RenderDevice.h>
++
++enum anv_renkuos_backend_operation {
++   ANV_RENKUOS_BACKEND_OBJECTS = 1u << 0,
++   ANV_RENKUOS_BACKEND_VM = 1u << 1,
++   ANV_RENKUOS_BACKEND_QUEUE = 1u << 2,
++   ANV_RENKUOS_BACKEND_TIMELINE_SYNC = 1u << 3,
++   ANV_RENKUOS_BACKEND_VALIDATED_SUBMISSION = 1u << 4,
++   ANV_RENKUOS_BACKEND_DEVICE_STATUS = 1u << 5,
++};
++
++#define ANV_RENKUOS_REQUIRED_BACKEND_OPERATIONS \
++   (ANV_RENKUOS_BACKEND_OBJECTS | ANV_RENKUOS_BACKEND_VM | \
++    ANV_RENKUOS_BACKEND_QUEUE | ANV_RENKUOS_BACKEND_TIMELINE_SYNC | \
++    ANV_RENKUOS_BACKEND_VALIDATED_SUBMISSION | \
++    ANV_RENKUOS_BACKEND_DEVICE_STATUS)
++
++static inline bool
++anv_renkuos_device_can_create_vulkan(
++   const struct intel_render_device_info *info,
++   uint32_t backend_operations)
++{
++   const uint32_t required_capabilities =
++      INTEL_RENDER_CAP_BUFFER_OBJECTS |
++      INTEL_RENDER_CAP_VM_BIND |
++      INTEL_RENDER_CAP_QUEUE_SUBMIT |
++      INTEL_RENDER_CAP_SYNCHRONIZATION;
++
++   if (info == NULL ||
++       info->struct_size < sizeof(*info) ||
++       info->abi_version != INTEL_RENDER_ABI_VERSION_1 ||
++       info->vendor_id != 0x8086 ||
++       info->device_id != INTEL_RENDER_N100_DEVICE_ID ||
++       info->graphics_generation != 12 ||
++       (info->capabilities & required_capabilities) != required_capabilities ||
++       (info->engine_mask & INTEL_RENDER_ENGINE_RENDER) == 0 ||
++       (backend_operations & ANV_RENKUOS_REQUIRED_BACKEND_OPERATIONS) !=
++          ANV_RENKUOS_REQUIRED_BACKEND_OPERATIONS)
++      return false;
++
++   for (unsigned i = 0;
++        i < sizeof(info->reserved) / sizeof(info->reserved[0]); i++) {
++      if (info->reserved[i] != 0)
++         return false;
++   }
++
++   return true;
++}
++
++#endif
+--- a/src/intel/vulkan/tests/anv_tests.cpp
++++ b/src/intel/vulkan/tests/anv_tests.cpp
+@@ -28,0 +29,4 @@
++#ifdef ANV_USE_RENKUOS_DISCOVERY
++ANV_C_TEST(RenkuOS, NativeDiscoveryGate, anv_renkuos_discovery_test);
++#endif
++
+--- /dev/null
++++ b/src/intel/vulkan/tests/anv_renkuos_discovery_test.c
+@@ -0,0 +1,66 @@
++/* Copyright © 2026 RenkuOS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_renkuos_discovery.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++#define CHECK(condition) do { if (!(condition)) abort(); } while (0)
++
++void
++anv_renkuos_discovery_test(void)
++{
++   struct intel_render_device_info info = {
++      .struct_size = sizeof(info),
++      .abi_version = INTEL_RENDER_ABI_VERSION_1,
++      .vendor_id = 0x8086,
++      .device_id = INTEL_RENDER_N100_DEVICE_ID,
++      .graphics_generation = 12,
++      .capabilities = INTEL_RENDER_CAP_BUFFER_OBJECTS |
++                      INTEL_RENDER_CAP_VM_BIND |
++                      INTEL_RENDER_CAP_QUEUE_SUBMIT |
++                      INTEL_RENDER_CAP_SYNCHRONIZATION,
++      .engine_mask = INTEL_RENDER_ENGINE_RENDER,
++   };
++   const uint32_t all_operations = ANV_RENKUOS_REQUIRED_BACKEND_OPERATIONS;
++   uint32_t complete_capabilities = info.capabilities;
++   info.capabilities = INTEL_RENDER_CAP_CPU_BUFFER_OBJECTS;
++   CHECK(!anv_renkuos_device_can_create_vulkan(&info, all_operations));
++   info.capabilities = complete_capabilities;
++
++   CHECK(!anv_renkuos_device_can_create_vulkan(&info, 0));
++   CHECK(anv_renkuos_device_can_create_vulkan(&info, all_operations));
++
++   info.capabilities &= ~INTEL_RENDER_CAP_VM_BIND;
++   CHECK(!anv_renkuos_device_can_create_vulkan(&info, all_operations));
++   info.capabilities |= INTEL_RENDER_CAP_VM_BIND;
++
++   info.engine_mask = 0;
++   CHECK(!anv_renkuos_device_can_create_vulkan(&info, all_operations));
++   info.engine_mask = INTEL_RENDER_ENGINE_RENDER;
++
++   info.device_id = 0x1234;
++   CHECK(!anv_renkuos_device_can_create_vulkan(&info, all_operations));
++   info.device_id = INTEL_RENDER_N100_DEVICE_ID;
++
++   info.graphics_generation = 11;
++   CHECK(!anv_renkuos_device_can_create_vulkan(&info, all_operations));
++   info.graphics_generation = 12;
++
++   info.abi_version = 2;
++   CHECK(!anv_renkuos_device_can_create_vulkan(&info, all_operations));
++   info.abi_version = INTEL_RENDER_ABI_VERSION_1;
++
++   info.struct_size--;
++   CHECK(!anv_renkuos_device_can_create_vulkan(&info, all_operations));
++   info.struct_size = sizeof(info);
++
++   info.reserved[0] = 1;
++   CHECK(!anv_renkuos_device_can_create_vulkan(&info, all_operations));
++   memset(info.reserved, 0, sizeof(info.reserved));
++
++   CHECK(!anv_renkuos_device_can_create_vulkan(
++      &info, all_operations & ~ANV_RENKUOS_BACKEND_VALIDATED_SUBMISSION));
++}

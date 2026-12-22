@@ -1,0 +1,42 @@
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -25,7 +25,9 @@
+ #include "util/mesa-blake3.h"
+ #include "util/os_misc.h"
+ 
++#ifndef ANV_USE_RENKUOS_DISCOVERY
+ #include <xf86drm.h>
++#endif
+ #include <fcntl.h>
+ #ifdef MAJOR_IN_SYSMACROS
+ #include <sys/sysmacros.h>
+@@ -3000,6 +3002,7 @@
+    return device->kmd_backend->physical_device_get_parameters(device);
+ }
+ 
++#ifndef ANV_USE_RENKUOS_DISCOVERY
+ VkResult
+ anv_physical_device_try_create(struct vk_instance *vk_instance,
+                                struct _drmDevice *drm_device,
+@@ -3365,6 +3368,7 @@
+       close(master_fd);
+    return result;
+ }
++#endif
+ 
+ void
+ anv_physical_device_destroy(struct vk_physical_device *vk_device)
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -1825,9 +1825,11 @@
+    return pdevice->va.scratch_surface_state_pool;
+ }
+ 
++#ifndef ANV_USE_RENKUOS_DISCOVERY
+ VkResult anv_physical_device_try_create(struct vk_instance *vk_instance,
+                                         struct _drmDevice *drm_device,
+                                         struct vk_physical_device **out);
++#endif
+ #ifdef ANV_USE_RENKUOS_DISCOVERY
+ VkResult anv_renkuos_enumerate(struct vk_instance *vk_instance);
+ #endif

@@ -1,0 +1,472 @@
+--- a/src/vulkan/wsi/presenter.h
++++ b/src/vulkan/wsi/presenter.h
+@@ -28,6 +28,10 @@
+ enum renku_present_result renku_present_rgba(struct renku_presenter* presenter,
+ 	const uint8_t* pixels, size_t available, size_t stride);
+ 
++// Serialize this configuration with renku_present_rgba.
++void renku_presenter_configure(struct renku_presenter* presenter,
++	uint32_t width, uint32_t height, uint32_t view_width, uint32_t view_height);
++
+ void renku_presenter_destroy(struct renku_presenter* presenter);
+ 
+ #ifdef __cplusplus
+--- a/src/vulkan/wsi/presenter.cpp
++++ b/src/vulkan/wsi/presenter.cpp
+@@ -17,8 +17,22 @@
+ 		: target(view), bounds(bounds) {}
+ 	BMessenger target;
+ 	BRect bounds;
++	uint32_t viewWidth = 0;
++	uint32_t viewHeight = 0;
+ };
+ 
++static bool
++view_size(BView* view, uint32_t& width, uint32_t& height)
++{
++	const BRect bounds = view->Bounds();
++	const int32 w = bounds.IntegerWidth(), h = bounds.IntegerHeight();
++	if (w < 0 || h < 0 || w >= 16384 || h >= 16384)
++		return false;
++	width = static_cast<uint32_t>(w) + 1;
++	height = static_cast<uint32_t>(h) + 1;
++	return true;
++}
++
+ renku_present_result
+ renku_presenter_create(void* nativeView, uint32_t width, uint32_t height,
+ 	renku_presenter** result)
+@@ -32,8 +46,9 @@
+ 	if (!view || !view->Window() || !view->Window()->IsLocked())
+ 		return RENKU_PRESENT_SURFACE_LOST;
+ 	BRect bounds(0, 0, width - 1, height - 1);
+-	if (view->Bounds() != bounds)
+-		return RENKU_PRESENT_OUT_OF_DATE;
++	uint32_t viewWidth, viewHeight;
++	if (!view_size(view, viewWidth, viewHeight))
++		return RENKU_PRESENT_INVALID_IMAGE;
+ 	renku_presenter* presenter = new(std::nothrow) renku_presenter(view, bounds);
+ 	if (!presenter)
+ 		return RENKU_PRESENT_NO_MEMORY;
+@@ -41,6 +56,8 @@
+ 		delete presenter;
+ 		return RENKU_PRESENT_SURFACE_LOST;
+ 	}
++	presenter->viewWidth = viewWidth;
++	presenter->viewHeight = viewHeight;
+ 	*result = presenter;
+ 	return RENKU_PRESENT_OK;
+ }
+@@ -89,15 +106,18 @@
+ 	renku_present_result status = RENKU_PRESENT_SURFACE_LOST;
+ 	if (view && view->Looper() == looper && view->Window()) {
+ 		status = RENKU_PRESENT_OUT_OF_DATE;
+-		if (view->Bounds() == bounds) {
++		uint32_t viewWidth, viewHeight;
++		if (view_size(view, viewWidth, viewHeight)
++			&& viewWidth == p->viewWidth && viewHeight == p->viewHeight) {
++			const BRect destination = view->Bounds();
+ 			for (size_t y = 0; y < height; ++y) {
+ 				const uint8_t* src = pixels + y * stride;
+ 				uint8_t* dst = static_cast<uint8_t*>(bitmap.Bits())
+ 					+ y * bitmap.BytesPerRow();
+ 				copy_rgba_to_bgrx(dst, src, width);
+ 			}
+-			view->SetViewBitmap(&bitmap, bounds, bounds, B_FOLLOW_LEFT_TOP, 0);
+-			view->DrawBitmap(&bitmap, bounds, bounds);
++			view->SetViewBitmap(&bitmap, bounds, destination, B_FOLLOW_LEFT_TOP, 0);
++			view->DrawBitmap(&bitmap, bounds, destination);
+ 			status = RENKU_PRESENT_OK;
+ 		}
+ 	}
+@@ -107,18 +127,28 @@
+ }
+ 
+ void
++renku_presenter_configure(renku_presenter* p, uint32_t width, uint32_t height,
++	uint32_t viewWidth, uint32_t viewHeight)
++{
++	p->bounds = BRect(0, 0, width - 1, height - 1);
++	p->viewWidth = viewWidth;
++	p->viewHeight = viewHeight;
++}
++
++void
+ renku_presenter_destroy(renku_presenter* p)
+ {
+ 	delete p;
+ }
+ 
+ struct renku_surface_watch {
+-	renku_surface_watch(BView* view, BRect bounds,
+-		void (*notify)(void*, renku_present_result), void* data)
+-		: target(view), bounds(bounds), notify(notify), data(data) {}
++	renku_surface_watch(BView* view, uint32_t width, uint32_t height,
++		void (*notify)(void*, renku_present_result, uint32_t, uint32_t), void* data)
++		: target(view), width(width), height(height), notify(notify), data(data) {}
+ 	BMessenger target;
+-	BRect bounds;
+-	void (*notify)(void*, renku_present_result);
++	uint32_t width;
++	uint32_t height;
++	void (*notify)(void*, renku_present_result, uint32_t, uint32_t);
+ 	void* data;
+ 	std::atomic<bool> stop{false};
+ 	thread_id thread;
+@@ -131,42 +161,48 @@
+ 	while (!watch->stop.load()) {
+ 		status_t lock = watch->target.LockTargetWithTimeout(20000);
+ 		renku_present_result result = RENKU_PRESENT_SURFACE_LOST;
++		uint32_t width = 0, height = 0;
+ 		if (lock == B_OK) {
+ 			BLooper* looper = nullptr;
+ 			BView* view = dynamic_cast<BView*>(watch->target.Target(&looper));
+ 			if (view && view->Looper() == looper && view->Window())
+-				result = view->Bounds() == watch->bounds
+-					? RENKU_PRESENT_OK : RENKU_PRESENT_OUT_OF_DATE;
++				result = view_size(view, width, height)
++					? RENKU_PRESENT_OK : RENKU_PRESENT_BUSY;
+ 			if (looper)
+ 				looper->Unlock();
+ 		} else if (lock == B_TIMED_OUT || lock == B_WOULD_BLOCK || lock == B_INTERRUPTED) {
+ 			result = RENKU_PRESENT_BUSY;
+ 		}
+-		if (result != RENKU_PRESENT_OK && result != RENKU_PRESENT_BUSY) {
+-			watch->notify(watch->data, result);
++		if (result == RENKU_PRESENT_SURFACE_LOST) {
++			watch->notify(watch->data, result, 0, 0);
+ 			break;
+ 		}
++		if (result == RENKU_PRESENT_OK && (width != watch->width || height != watch->height)) {
++			watch->width = width;
++			watch->height = height;
++			watch->notify(watch->data, RENKU_PRESENT_OUT_OF_DATE, width, height);
++		}
+ 		snooze(20000);
+ 	}
+ 	return 0;
+ }
+ 
+ extern "C" renku_present_result
+-renku_surface_watch_start(void* nativeView, uint32_t width, uint32_t height,
+-	void (*notify)(void*, renku_present_result), void* data,
++renku_surface_watch_start(void* nativeView,
++	void (*notify)(void*, renku_present_result, uint32_t, uint32_t), void* data,
+ 	renku_surface_watch** out, bool* fifoPaced)
+ {
+-	if (!out || !fifoPaced || !notify || !width || !height)
++	if (!out || !fifoPaced || !notify)
+ 		return RENKU_PRESENT_INVALID_IMAGE;
+ 	*out = nullptr;
+ 	*fifoPaced = false;
+ 	auto* view = static_cast<BView*>(nativeView);
+ 	if (!view || !view->Window() || !view->Window()->IsLocked())
+ 		return RENKU_PRESENT_SURFACE_LOST;
+-	const BRect bounds(0, 0, width - 1, height - 1);
+-	if (view->Bounds() != bounds)
+-		return RENKU_PRESENT_OUT_OF_DATE;
+-	auto* watch = new(std::nothrow) renku_surface_watch(view, bounds, notify, data);
++	uint32_t width, height;
++	if (!view_size(view, width, height))
++		return RENKU_PRESENT_INVALID_IMAGE;
++	auto* watch = new(std::nothrow) renku_surface_watch(view, width, height, notify, data);
+ 	if (!watch)
+ 		return RENKU_PRESENT_NO_MEMORY;
+ 	if (!watch->target.IsValid()) {
+@@ -178,14 +214,13 @@
+ 		delete watch;
+ 		return RENKU_PRESENT_NO_MEMORY;
+ 	}
++	notify(data, RENKU_PRESENT_OUT_OF_DATE, width, height);
+ 	if (resume_thread(watch->thread) != B_OK) {
+ 		kill_thread(watch->thread);
+ 		delete watch;
+ 		return RENKU_PRESENT_NO_MEMORY;
+ 	}
+ 	*out = watch;
+-	// Surface creation is called with the looper held. Probe one finite
+-	// retrace before exposing the experimental paced copy path.
+ 	BScreen screen(view->Window());
+ 	*fifoPaced = screen.WaitForRetrace(100000) == B_OK;
+ 	return RENKU_PRESENT_OK;
+--- a/src/vulkan/wsi/wsi_common_renkuos.c
++++ b/src/vulkan/wsi/wsi_common_renkuos.c
+@@ -53,6 +53,7 @@
+ 
+ #include "present_readback.h" /* Supplied renku_wait_and_present declaration. */
+ #include "util/macros.h"
++#include "renku_resize_policy.h"
+ #include "util/timespec.h"
+ #include "vk_device.h"
+ #include "vk_instance.h"
+@@ -63,8 +64,6 @@
+ #define RENKUOS_WSI_PLATFORM_INDEX UINT32_MAX
+ #endif
+ 
+-#define RENKU_WIDTH 256u
+-#define RENKU_HEIGHT 256u
+ #define RENKU_MAX_IMAGES 3u
+ #define RENKU_PRESENT_TIMEOUT_NS UINT64_C(1000000000)
+ 
+@@ -83,8 +82,8 @@
+  * owns its bitmap storage. The watch and presenter must outlive a closed view.
+  */
+ extern enum renku_present_result
+-renku_surface_watch_start(void *view, uint32_t width, uint32_t height,
+-                          void (*notify)(void *, enum renku_present_result),
++renku_surface_watch_start(void *view,
++                          void (*notify)(void *, enum renku_present_result, uint32_t, uint32_t),
+                           void *data, struct renku_surface_watch **watch,
+                           bool *fifo_paced);
+ 
+@@ -140,6 +139,9 @@
+    pthread_cond_t changed;
+    pthread_mutex_t presenter_lock;
+    uint32_t refs;
++   uint64_t generation;
++   uint32_t view_width, view_height;
++   VkExtent2D extent;
+    VkResult status;
+    bool fifo_paced;
+ };
+@@ -156,6 +158,9 @@
+ struct renku_swapchain {
+    struct wsi_swapchain base;
+    struct renku_surface *surface;
++   uint64_t generation;
++   uint32_t view_width, view_height;
++   VkExtent2D extent;
+    struct renku_image images[RENKU_MAX_IMAGES];
+    VkResult status;
+    uint32_t next_image;
+@@ -165,8 +170,6 @@
+    bool destroying;
+ };
+ 
+-static const VkExtent2D renku_extent = { RENKU_WIDTH, RENKU_HEIGHT };
+-
+ static const VkSurfaceFormatKHR renku_format = {
+    .format = VK_FORMAT_R8G8B8A8_UNORM,
+    .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+@@ -203,21 +206,50 @@
+ }
+ 
+ static void
+-renku_surface_changed(void *data, enum renku_present_result event)
++renku_surface_changed(void *data, enum renku_present_result event,
++                      uint32_t width, uint32_t height)
+ {
+-   if (event == RENKU_PRESENT_SURFACE_LOST || event == RENKU_PRESENT_OUT_OF_DATE)
+-      renku_surface_invalidate(data, renku_platform_result(event));
++   struct renku_surface *surface = data;
++   if (event == RENKU_PRESENT_SURFACE_LOST) {
++      renku_surface_invalidate(surface, VK_ERROR_SURFACE_LOST_KHR);
++      return;
++   }
++   if (event != RENKU_PRESENT_OUT_OF_DATE || !width || !height)
++      return;
++
++   pthread_mutex_lock(&surface->lock);
++   if (surface->status == VK_SUCCESS &&
++       (surface->view_width != width || surface->view_height != height)) {
++      if (surface->generation == UINT64_MAX) {
++         surface->status = VK_ERROR_SURFACE_LOST_KHR;
++      } else {
++         surface->generation++;
++         surface->view_width = width;
++         surface->view_height = height;
++         surface->extent = (VkExtent2D) { renku_render_axis(width), renku_render_axis(height) };
++      }
++      pthread_cond_broadcast(&surface->changed);
++   }
++   pthread_mutex_unlock(&surface->lock);
+ }
+ 
+ static VkResult
+-renku_surface_status(struct renku_surface *surface)
++renku_surface_extent(struct renku_surface *surface, VkExtent2D *extent)
+ {
+    pthread_mutex_lock(&surface->lock);
+    VkResult result = surface->status;
++   if (extent)
++      *extent = surface->extent;
+    pthread_mutex_unlock(&surface->lock);
+    return result;
+ }
+ 
++static VkResult
++renku_surface_status(struct renku_surface *surface)
++{
++   return renku_surface_extent(surface, NULL);
++}
++
+ static void
+ renku_surface_unref(struct renku_surface *surface)
+ {
+@@ -299,11 +331,11 @@
+       goto fail_condition;
+ 
+    result = renku_platform_result(
+-      renku_presenter_create(attached_view, RENKU_WIDTH, RENKU_HEIGHT,
++      renku_presenter_create(attached_view, 256, 256,
+                              &surface->presenter));
+    if (result == VK_SUCCESS) {
+       result = renku_platform_result(
+-         renku_surface_watch_start(attached_view, RENKU_WIDTH, RENKU_HEIGHT,
++         renku_surface_watch_start(attached_view,
+                                    renku_surface_changed, surface,
+                                    &surface->watch, &surface->fifo_paced));
+    }
+@@ -352,16 +384,17 @@
+                        const void *info_next, VkSurfaceCapabilities2KHR *caps)
+ {
+    struct renku_surface *surface = (struct renku_surface *)icd_surface;
+-   VkResult result = renku_surface_status(surface);
++   VkExtent2D extent;
++   VkResult result = renku_surface_extent(surface, &extent);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+    caps->surfaceCapabilities = (VkSurfaceCapabilitiesKHR) {
+       .minImageCount = 2,
+       .maxImageCount = RENKU_MAX_IMAGES,
+-      .currentExtent = renku_extent,
+-      .minImageExtent = renku_extent,
+-      .maxImageExtent = renku_extent,
++      .currentExtent = extent,
++      .minImageExtent = extent,
++      .maxImageExtent = extent,
+       .maxImageArrayLayers = 1,
+       .supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+       .currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+@@ -386,8 +419,8 @@
+          scaling->supportedPresentScaling = 0;
+          scaling->supportedPresentGravityX = 0;
+          scaling->supportedPresentGravityY = 0;
+-         scaling->minScaledImageExtent = renku_extent;
+-         scaling->maxScaledImageExtent = renku_extent;
++         scaling->minScaledImageExtent = extent;
++         scaling->maxScaledImageExtent = extent;
+          break;
+       }
+       case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
+@@ -480,13 +513,14 @@
+                              UNUSED struct wsi_device *wsi, uint32_t *count,
+                              VkRect2D *rectangles)
+ {
+-   VkResult result = renku_surface_status((struct renku_surface *)surface);
++   VkExtent2D extent;
++   VkResult result = renku_surface_extent((struct renku_surface *)surface, &extent);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+    VK_OUTARRAY_MAKE_TYPED(VkRect2D, out, rectangles, count);
+    vk_outarray_append_typed(VkRect2D, &out, rect) {
+-      *rect = (VkRect2D) { .offset = { 0, 0 }, .extent = renku_extent };
++      *rect = (VkRect2D) { .offset = { 0, 0 }, .extent = extent };
+    }
+    return vk_outarray_status(&out);
+ }
+@@ -497,7 +531,8 @@
+ {
+    if (chain->surface->status != VK_SUCCESS)
+       return chain->surface->status;
+-   if (chain->destroying || (acquiring && chain->retired))
++   if (chain->generation != chain->surface->generation || chain->destroying ||
++       (acquiring && chain->retired))
+       return VK_ERROR_OUT_OF_DATE_KHR;
+    return chain->status;
+ }
+@@ -666,8 +701,12 @@
+ 
+    VK_FROM_HANDLE(vk_device, device, base->device);
+    pthread_mutex_lock(&surface->presenter_lock);
+-   result = renku_surface_status(surface);
++   pthread_mutex_lock(&surface->lock);
++   result = renku_admission_status(chain, false);
++   pthread_mutex_unlock(&surface->lock);
+    if (result == VK_SUCCESS) {
++      renku_presenter_configure(surface->presenter, chain->extent.width, chain->extent.height,
++                                chain->view_width, chain->view_height);
+       result = renku_wait_and_present(
+          base->device, base->wsi->WaitForFences,
+          device->dispatch_table.InvalidateMappedMemoryRanges,
+@@ -675,7 +714,7 @@
+    }
+    pthread_mutex_unlock(&surface->presenter_lock);
+ 
+-   if (result == VK_ERROR_SURFACE_LOST_KHR || result == VK_ERROR_OUT_OF_DATE_KHR)
++   if (result == VK_ERROR_SURFACE_LOST_KHR)
+       renku_surface_invalidate(surface, result);
+ 
+    pthread_mutex_lock(&surface->lock);
+@@ -786,9 +825,11 @@
+                                           &req);
+    const size_t size = req.size;
+    const size_t stride = base->image_info.linear_stride;
+-   if ((VkDeviceSize)size != req.size || stride < RENKU_WIDTH * 4u ||
+-       stride > SIZE_MAX / RENKU_HEIGHT ||
+-       size < (RENKU_HEIGHT - 1u) * stride + RENKU_WIDTH * 4u)
++   const struct renku_swapchain *chain = (const struct renku_swapchain *)base;
++   const uint32_t width = chain->extent.width, height = chain->extent.height;
++   if ((VkDeviceSize)size != req.size || stride < width * 4u ||
++       stride > SIZE_MAX / height ||
++       size < (height - 1u) * stride + width * 4u)
+       return VK_ERROR_INITIALIZATION_FAILED;
+ 
+    image->readback = (struct renku_present_readback) {
+@@ -822,12 +863,15 @@
+       pthread_cond_broadcast(&surface->changed);
+    }
+    VkResult result = surface->status;
++   const uint64_t generation = surface->generation;
++   const uint32_t view_width = surface->view_width, view_height = surface->view_height;
++   const VkExtent2D extent = surface->extent;
+    pthread_mutex_unlock(&surface->lock);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   if (info->imageExtent.width != RENKU_WIDTH ||
+-       info->imageExtent.height != RENKU_HEIGHT)
++   if (info->imageExtent.width != extent.width ||
++       info->imageExtent.height != extent.height)
+       return VK_ERROR_OUT_OF_DATE_KHR;
+ 
+    if (!surface->fifo_paced || info->presentMode != VK_PRESENT_MODE_FIFO_KHR ||
+@@ -862,6 +906,10 @@
+    }
+ 
+    chain->surface = surface;
++   chain->generation = generation;
++   chain->view_width = view_width;
++   chain->view_height = view_height;
++   chain->extent = extent;
+    chain->base.destroy = renku_destroy_swapchain;
+    chain->base.get_wsi_image = renku_get_image;
+    chain->base.acquire_next_image = renku_acquire;
+@@ -885,6 +933,8 @@
+ 
+    pthread_mutex_lock(&surface->lock);
+    result = surface->status;
++   if (result == VK_SUCCESS && surface->generation != generation)
++      result = VK_ERROR_OUT_OF_DATE_KHR;
+    if (result == VK_SUCCESS)
+       surface->refs++;
+    pthread_mutex_unlock(&surface->lock);
+--- /dev/null
++++ b/src/vulkan/wsi/renku_resize_policy.h
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <stdint.h>
++
++/* Match GFX120 Y64K RGBA8 tile dimensions. The provisional WSI profile
++ * exposes only 128- and 256-pixel axes while the owner path is qualified.
++ * Scaling at the presenter covers view dimensions between tile boundaries.
++ */
++static inline uint32_t
++renku_render_axis(uint32_t view_axis)
++{
++   return view_axis < 256u ? 128u : 256u;
++}

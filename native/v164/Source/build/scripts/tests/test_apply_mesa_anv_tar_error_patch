@@ -1,0 +1,66 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+[[ $# -eq 1 ]] || {
+	echo "Usage: $0 <pristine-pinned-mesa-26.3.0-source-dir>" >&2
+	exit 2
+}
+
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+source=$(cd "$1" && pwd -P)
+apply="$root/build/scripts/apply_mesa_anv_patches"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/mesa-anv-tar-errors.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+[[ $(<"$source/VERSION") == 26.3.0 ]]
+mkdir -p "$tmp/source/src/intel/vulkan" "$tmp/source/src/intel/mda" \
+	"$tmp/patches" "$tmp/include/util"
+printf '26.3.0\n' > "$tmp/source/VERSION"
+for file in \
+	src/intel/vulkan/anv_shader.c \
+	src/intel/vulkan/anv_private.h \
+	src/intel/mda/debug_archiver.c \
+	src/intel/mda/debug_archiver.h \
+	src/intel/mda/tar.c \
+	src/intel/mda/tar.h \
+	src/intel/mda/slice.h; do
+	mkdir -p "$tmp/source/$(dirname "$file")"
+	cp -p "$source/$file" "$tmp/source/$file"
+done
+cat > "$tmp/include/util/hash_table.h" <<'HEADER'
+struct hash_table;
+struct hash_entry;
+struct hash_entry *_mesa_hash_table_search(struct hash_table *table,
+						 const void *key);
+HEADER
+for patch in \
+	0065-anv-mda-propagate-tar-write-errors.patch \
+	0064-anv-renkuos-capture-uploaded-shader-code.patch; do
+	cp -p "$root/3rdparty/mesa/patches/mesa-26.3.0/$patch" "$tmp/patches/"
+done
+
+apply_output=$("$apply" "$tmp/source" "$tmp/patches")
+printf '%s\n' "$apply_output"
+line64=$(grep -nF 'Applied 0064-anv-renkuos-capture-uploaded-shader-code.patch' <<< "$apply_output" | cut -d: -f1)
+line65=$(grep -nF 'Applied 0065-anv-mda-propagate-tar-write-errors.patch' <<< "$apply_output" | cut -d: -f1)
+[[ -n $line64 && -n $line65 && $line64 -lt $line65 ]]
+compile_flags=(-std=c11 -Wall -Wextra -Werror)
+case ${MESA_TAR_TEST_SANITIZER:-none} in
+	none) ;;
+	address) compile_flags+=(-fsanitize=address -fno-omit-frame-pointer) ;;
+	undefined) compile_flags+=(-fsanitize=undefined -fno-omit-frame-pointer) ;;
+	*) echo "Unknown MESA_TAR_TEST_SANITIZER" >&2; exit 2 ;;
+esac
+cc "${compile_flags[@]}" \
+	-ffunction-sections -fdata-sections \
+	-I"$tmp/include" \
+	-I"$tmp/source/src/intel/mda" \
+	"$tmp/source/src/intel/mda/tar.c" \
+	"$root/3rdparty/mesa/tests/test_mda_tar_writer_errors.c" \
+	-Wl,--gc-sections -Wl,--wrap=fwrite -Wl,--wrap=fflush -Wl,--wrap=fseek \
+	-o "$tmp/test-mda-tar-writer-errors"
+"$tmp/test-mda-tar-writer-errors"
+
+echo "Mesa 0065 tar padding/end-marker write failures propagate to tar_writer.error"

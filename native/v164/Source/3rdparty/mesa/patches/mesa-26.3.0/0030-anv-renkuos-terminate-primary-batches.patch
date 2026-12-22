@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RenkuOS Graphics Work <graphics@renkuos.invalid>
+Date: Sun, 29 Nov 2026 00:00:00 +0900
+Subject: [PATCH] anv: terminate RenkuOS primary batches individually
+
+The native queue ABI submits a single batch BO per ioctl. ANV's primary
+batch chaining leaves a self-jump placeholder that the DRM backends
+rewrite during submission. Skip that optimization for RenkuOS so ANV
+submits each primary in order with its own MI_BATCH_BUFFER_END.
+
+Put the optional alignment MI_NOOP before MI_BATCH_BUFFER_END because
+the RenkuOS validator requires the end packet to be the final dword.
+
+---
+diff --git a/src/intel/vulkan/anv_batch_chain.c b/src/intel/vulkan/anv_batch_chain.c
+--- a/src/intel/vulkan/anv_batch_chain.c
++++ b/src/intel/vulkan/anv_batch_chain.c
+@@ -1037,6 +1037,13 @@
+       assert(cmd_buffer->batch.start == batch_bo->bo->map);
+       assert(cmd_buffer->batch.end == batch_bo->bo->map + batch_bo->bo->size);
+
++      /* The RenkuOS validator requires MI_BATCH_BUFFER_END to be the last
++       * dword. Put alignment padding before the end on that backend.
++       */
++      if (devinfo->kmd_type == INTEL_KMD_TYPE_RENKUOS &&
++          ((cmd_buffer->batch.next - cmd_buffer->batch.start) & 4) == 0)
++         anv_batch_emit(&cmd_buffer->batch, GFX9_MI_NOOP, noop);
++
+       /* Save end instruction location to override it later. */
+       cmd_buffer->batch_end = cmd_buffer->batch.next;
+
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -5151,7 +5151,9 @@
+ static inline bool
+ anv_cmd_buffer_is_chainable(struct anv_cmd_buffer *cmd_buffer)
+ {
+-   return !(cmd_buffer->usage_flags &
++   /* The RenkuOS queue ABI takes one independently terminated batch. */
++   return cmd_buffer->device->info->kmd_type != INTEL_KMD_TYPE_RENKUOS &&
++          !(cmd_buffer->usage_flags &
+             VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+           !(cmd_buffer->is_companion_rcs_cmd_buffer);
+ }
+diff --git a/src/intel/vulkan/tests/anv_kmd_backend_lifecycle_test.c b/src/intel/vulkan/tests/anv_kmd_backend_lifecycle_test.c
+--- a/src/intel/vulkan/tests/anv_kmd_backend_lifecycle_test.c
++++ b/src/intel/vulkan/tests/anv_kmd_backend_lifecycle_test.c
+@@ -4,12 +4,67 @@
+  */
+
+ #include "anv_kmd_backend.h"
++#include "anv_private.h"
+ #include "test_common.h"
++
++static void
++test_primary_batch_finalization(void)
++{
++   const uint32_t batch_end_opcode = UINT32_C(0x05000000);
++   struct intel_device_info info = { .kmd_type = INTEL_KMD_TYPE_RENKUOS };
++   struct anv_device device = { .info = &info };
++
++   for (unsigned command_dwords = 1; command_dwords <= 2; command_dwords++) {
++      uint32_t storage[8] = { 0 };
++      storage[command_dwords] = UINT32_C(0xdeadbeef);
++      struct anv_bo bo = { .map = storage, .size = sizeof(storage) };
++      struct anv_batch_bo batch_bo = { .bo = &bo };
++      struct anv_cmd_buffer cmd_buffer = {
++         .device = &device,
++         .vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++         .batch.start_addr.bo = &bo,
++         .batch.start = storage,
++         .batch.next = storage + command_dwords,
++         /* Reserve space for the three-dword MI_BATCH_BUFFER_START. */
++         .batch.end = storage + ARRAY_SIZE(storage) - 3,
++         .batch.relocs = &batch_bo.relocs,
++         .batch.status = VK_SUCCESS,
++      };
++      list_inithead(&cmd_buffer.batch_bos);
++      list_addtail(&batch_bo.link, &cmd_buffer.batch_bos);
++
++      ASSERT(!anv_cmd_buffer_is_chainable(&cmd_buffer));
++      anv_cmd_buffer_end_batch_buffer(&cmd_buffer);
++
++      const unsigned padding_dwords = command_dwords % 2 == 0;
++      const unsigned end_index = command_dwords + padding_dwords;
++      ASSERT(!batch_bo.chained);
++      ASSERT(cmd_buffer.batch_end == storage + end_index);
++      ASSERT(batch_bo.length == (end_index + 1) * sizeof(uint32_t));
++      ASSERT(storage[end_index] == batch_end_opcode);
++      if (end_index != command_dwords)
++         ASSERT(storage[command_dwords] == 0);
++   }
++
++   struct anv_cmd_buffer cmd_buffer = { .device = &device };
++   const enum intel_kmd_type linux_backends[] = {
++      INTEL_KMD_TYPE_I915, INTEL_KMD_TYPE_XE,
++   };
++   for (unsigned i = 0; i < ARRAY_SIZE(linux_backends); i++) {
++      info.kmd_type = linux_backends[i];
++      cmd_buffer.usage_flags = 0;
++      ASSERT(anv_cmd_buffer_is_chainable(&cmd_buffer));
++      cmd_buffer.usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
++      ASSERT(!anv_cmd_buffer_is_chainable(&cmd_buffer));
++   }
++}
+
+ void anv_kmd_backend_lifecycle_test(void);
+
+ void anv_kmd_backend_lifecycle_test(void)
+ {
++   test_primary_batch_finalization();
++
+ #if defined(ANV_USE_RENKUOS_DISCOVERY)
+    const struct anv_kmd_backend *renkuos =
+       anv_kmd_backend_get(INTEL_KMD_TYPE_RENKUOS);

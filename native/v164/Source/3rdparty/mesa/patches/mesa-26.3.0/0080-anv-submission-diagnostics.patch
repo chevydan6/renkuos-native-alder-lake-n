@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: MIT
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -546,7 +546,7 @@
+             if (i % 8 == 7 || i + 1 == count)
+                fputc('\n', stderr);
+          }
+-         if (linear_primary && !request.sequence &&
++         if (!request.sequence &&
+              request.failure_stage == INTEL_RENDER_QUEUE_FAILURE_DRAW_PREFLIGHT &&
+              info_status == B_OK && failure.struct_size == sizeof(failure) &&
+              failure.abi_version == request.abi_version &&
+@@ -557,7 +557,7 @@
+              !failure.cleanup_status)
+          {
+             renkuos_trace_transfers(queue->device, words, command_size);
+-            if (failure.flags == 15 &&
++            if (linear_primary && failure.flags == 15 &&
+                 failure.result_kind == INTEL_RENDER_QUEUE_FAILURE_RESULT_ENUM &&
+                 failure.detail_kind == INTEL_RENDER_QUEUE_FAILURE_DETAIL_DRAW_PREFLIGHT &&
+                 failure.detail0 == INTEL_RENDER_DRAW_BUILD_IMAGE &&
+@@ -648,6 +648,34 @@
+    }
+ }
+
++/* Log lengths only. Never expose addresses or command contents. */
++static VkResult
++renkuos_reject_join(struct anv_cmd_buffer *cmd, const char *reason,
++                    unsigned index, uint32_t total)
++{
++   if (debug_get_bool_option("RENKUOS_ANV_TRACE", false)) {
++      char sizes[16 * 12 + 1] = {0};
++      unsigned n = 0;
++      size_t used = 0;
++      list_for_each_entry(struct anv_batch_bo, part, &cmd->batch_bos, link) {
++         if (n == 16)
++            break;
++         int len = snprintf(sizes + used, sizeof(sizes) - used,
++                            "%s%u", n ? "," : "", (unsigned)part->length);
++         if (len < 0 || (size_t)len >= sizeof(sizes) - used)
++            break;
++         used += len;
++         n++;
++      }
++      fprintf(stderr, "RENKUOS_ANV_PATCH_0080_SUBMISSION_DIAGNOSTICS\n"
++                      "RenkuOS ANV join reject reason=%s index=%u checked=%u"
++              " total=%zu limit=%zu lengths=%s\n", reason, index, total,
++              (size_t)cmd->total_batch_size,
++              (size_t)INTEL_RENDER_MAX_LINEAR_PRIMARY_SIZE, sizes);
++   }
++   return VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
+ /* ANV extends the main batch only between packets, reserving three
+  * dwords for each first-level PPGTT link. Join those owned runs in one
+  * coherent pool BO, without modifying the executable command buffer.
+@@ -662,51 +690,87 @@
+    uint32_t total = 0;
+    *out = NULL;
+    *out_size = 0;
+-   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+-       cmd->exec_mode != ANV_CMD_BUFFER_EXEC_MODE_PRIMARY ||
+-       cmd->device->physical->uses_relocs ||
+-       cmd->generation.ring_bo || !list_is_empty(&cmd->generation.batch_bos))
+-      return VK_ERROR_FEATURE_NOT_PRESENT;
++   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
++      return renkuos_reject_join(cmd, "level", count, total);
++   if (cmd->exec_mode != ANV_CMD_BUFFER_EXEC_MODE_PRIMARY)
++      return renkuos_reject_join(cmd, "mode", count, total);
++   if (cmd->device->physical->uses_relocs)
++      return renkuos_reject_join(cmd, "relocs", count, total);
++   if (cmd->generation.ring_bo)
++      return renkuos_reject_join(cmd, "ring", count, total);
++   if (!list_is_empty(&cmd->generation.batch_bos))
++      return renkuos_reject_join(cmd, "generation", count, total);
+
+    list_for_each_entry(struct anv_batch_bo, part, &cmd->batch_bos, link) {
+       const struct anv_bo *bo = part->bo;
+-      if (count == ARRAY_SIZE(parts) || !bo || !bo->map || !bo->gem_handle ||
+-          !bo->offset || (bo->offset & 7) || part->chained ||
+-          part->length < 8 || (part->length & 3) || part->length > bo->size ||
+-          part->length > INTEL_RENDER_MAX_LINEAR_PRIMARY_SIZE - total)
+-         return VK_ERROR_FEATURE_NOT_PRESENT;
++      if (count == ARRAY_SIZE(parts))
++         return renkuos_reject_join(cmd, "count", count, total);
++      if (!bo)
++         return renkuos_reject_join(cmd, "bo", count, total);
++      if (!bo->map)
++         return renkuos_reject_join(cmd, "map", count, total);
++      if (!bo->gem_handle)
++         return renkuos_reject_join(cmd, "handle", count, total);
++      if (!bo->offset)
++         return renkuos_reject_join(cmd, "offset", count, total);
++      if ((bo->offset & 7))
++         return renkuos_reject_join(cmd, "alignment", count, total);
++      if (part->chained)
++         return renkuos_reject_join(cmd, "chained", count, total);
++      if (part->length < 8)
++         return renkuos_reject_join(cmd, "short", count, total);
++      if ((part->length & 3))
++         return renkuos_reject_join(cmd, "dwords", count, total);
++      if (part->length > bo->size)
++         return renkuos_reject_join(cmd, "range", count, total);
++      if (part->length > INTEL_RENDER_MAX_LINEAR_PRIMARY_SIZE - total)
++         return renkuos_reject_join(cmd, "limit", count, total);
+       for (unsigned i = 0; i < count; i++) {
+          const struct anv_bo *prev = parts[i]->bo;
+-         if (prev->gem_handle == bo->gem_handle || prev->offset == bo->offset)
+-            return VK_ERROR_FEATURE_NOT_PRESENT;
++         if (prev->gem_handle == bo->gem_handle)
++            return renkuos_reject_join(cmd, "alias_handle", count, total);
++         if (prev->offset == bo->offset)
++            return renkuos_reject_join(cmd, "alias_offset", count, total);
+       }
+       parts[count++] = part;
+       total += part->length;
+    }
+-   if (count < 2 || total != cmd->total_batch_size)
+-      return VK_ERROR_FEATURE_NOT_PRESENT;
++   if (count < 2)
++      return renkuos_reject_join(cmd, "few", count, total);
++   if (total != cmd->total_batch_size)
++      return renkuos_reject_join(cmd, "size", count, total);
+
+    const struct anv_batch_bo *tail = parts[count - 1];
+    const uint8_t *end = (const uint8_t *)tail->bo->map + tail->length;
+    uint32_t terminator;
+    memcpy(&terminator, end - 4, sizeof(terminator));
+-   if ((tail->length & 7) || cmd->batch.start_addr.bo != tail->bo ||
+-       cmd->batch.start_addr.offset || cmd->batch.start != tail->bo->map ||
+-       cmd->batch.next != end || (const void *)cmd->batch_end != end - 4 ||
+-       terminator != UINT32_C(0x05000000))
+-      return VK_ERROR_FEATURE_NOT_PRESENT;
++   if ((tail->length & 7))
++      return renkuos_reject_join(cmd, "tail_align", count - 1, total);
++   if (cmd->batch.start_addr.bo != tail->bo)
++      return renkuos_reject_join(cmd, "tail_bo", count - 1, total);
++   if (cmd->batch.start_addr.offset)
++      return renkuos_reject_join(cmd, "tail_offset", count - 1, total);
++   if (cmd->batch.start != tail->bo->map)
++      return renkuos_reject_join(cmd, "tail_map", count - 1, total);
++   if (cmd->batch.next != end)
++      return renkuos_reject_join(cmd, "tail_next", count - 1, total);
++   if ((const void *)cmd->batch_end != end - 4)
++      return renkuos_reject_join(cmd, "tail_end", count - 1, total);
++   if (terminator != UINT32_C(0x05000000))
++      return renkuos_reject_join(cmd, "terminator", count - 1, total);
+
+    for (unsigned i = 0; i + 1 < count; i++) {
+       const struct anv_batch_bo *part = parts[i];
+       if (part->length < 16)
+-         return VK_ERROR_FEATURE_NOT_PRESENT;
++         return renkuos_reject_join(cmd, "short_link", i, total);
+       uint32_t link[3];
+       memcpy(link, (const uint8_t *)part->bo->map + part->length - sizeof(link),
+              sizeof(link));
+       uint64_t next = parts[i + 1]->bo->offset;
+-      if (link[0] != UINT32_C(0x18800101) ||
+-          ((uint64_t)link[2] << 32 | link[1]) != intel_canonical_address(next))
+-         return VK_ERROR_FEATURE_NOT_PRESENT;
++      if (link[0] != UINT32_C(0x18800101))
++         return renkuos_reject_join(cmd, "opcode", i, total);
++      if (((uint64_t)link[2] << 32 | link[1]) != intel_canonical_address(next))
++         return renkuos_reject_join(cmd, "target", i, total);
+    }
+
+    struct anv_bo *linear = NULL;
+--- a/src/intel/vulkan/renkuos/renkuos_transfer_capture.h
++++ b/src/intel/vulkan/renkuos/renkuos_transfer_capture.h
+@@ -7,9 +7,9 @@
+ #include <stdint.h>
+
+ /*
+- * Diagnostic-only capture of the reviewed GFX120 joined transfer primary.
++ * Diagnostic-only capture of the reviewed GFX120 transfer primary.
+  * The walker accepts only its known packet headers and exact packet lengths,
+- * permits at most 128 KiB and 2 through 128 draws, then reads six records per
++ * permits at most 128 KiB and 1 through 128 draws, then reads six records per
+  * draw in kind order 0 through 5. Each record is at most 128 bytes. This does not
+  * authorize or submit commands.
+  *
+@@ -68 +68 @@
+-	const size_t kMinDraws = 2;
++	const size_t kMinDraws = 1;

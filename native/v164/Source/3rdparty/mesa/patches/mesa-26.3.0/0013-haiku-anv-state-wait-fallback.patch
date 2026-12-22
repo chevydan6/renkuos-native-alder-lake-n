@@ -1,0 +1,97 @@
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -35,6 +35,47 @@
+ #include "util/futex.h"
+ #include "util/os_mman.h"
+ 
++#if defined(HAVE_HAIKU_PLATFORM) && !UTIL_FUTEX_SUPPORTED
++#include <pthread.h>
++
++/* Pool growth is rare. Use a condition variable on Haiku, which has no
++ * futex-like API. The caller publishes the state change before waking; the
++ * shared mutex closes the check-to-wait race, and waiters recheck the value.
++ */
++static pthread_mutex_t anv_allocator_wait_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t anv_allocator_wait_cond = PTHREAD_COND_INITIALIZER;
++
++static void
++anv_allocator_wait_u32(uint32_t *addr, uint32_t value)
++{
++   pthread_mutex_lock(&anv_allocator_wait_mutex);
++   while (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == value)
++      pthread_cond_wait(&anv_allocator_wait_cond, &anv_allocator_wait_mutex);
++   pthread_mutex_unlock(&anv_allocator_wait_mutex);
++}
++
++static void
++anv_allocator_wake_u32(uint32_t *addr)
++{
++   (void)addr;
++   pthread_mutex_lock(&anv_allocator_wait_mutex);
++   pthread_cond_broadcast(&anv_allocator_wait_cond);
++   pthread_mutex_unlock(&anv_allocator_wait_mutex);
++}
++#else
++static inline void
++anv_allocator_wait_u32(uint32_t *addr, uint32_t value)
++{
++   (void)futex_wait(addr, value, NULL);
++}
++
++static inline void
++anv_allocator_wake_u32(uint32_t *addr)
++{
++   (void)futex_wake(addr, INT32_MAX);
++}
++#endif
++
+ #ifdef HAVE_VALGRIND
+ #define VG_NOACCESS_READ(__ptr) ({                       \
+    VALGRIND_MAKE_MEM_DEFINED((__ptr), sizeof(*(__ptr))); \
+@@ -287,9 +328,9 @@
+ 
+          old.u64 = __sync_lock_test_and_set(&table->state.u64, new.u64);
+          if (old.next != state.next)
+-            futex_wake(&table->state.end, INT32_MAX);
++            anv_allocator_wake_u32(&table->state.end);
+       } else {
+-         futex_wait(&table->state.end, state.end, NULL);
++         anv_allocator_wait_u32(&table->state.end, state.end);
+          continue;
+       }
+    }
+@@ -643,18 +684,18 @@
+          do {
+             new.end = anv_block_pool_grow(pool, pool_state, block_size);
+             if (pool->size > 0 && new.end == 0) {
+-               futex_wake(&pool_state->end, INT32_MAX);
++               anv_allocator_wake_u32(&pool_state->end);
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+             }
+          } while (new.end < new.next);
+ 
+          old.u64 = __sync_lock_test_and_set(&pool_state->u64, new.u64);
+          if (old.next != state.next)
+-            futex_wake(&pool_state->end, INT32_MAX);
++            anv_allocator_wake_u32(&pool_state->end);
+          *offset = state.next;
+          return VK_SUCCESS;
+       } else {
+-         futex_wait(&pool_state->end, state.end, NULL);
++         anv_allocator_wait_u32(&pool_state->end, state.end);
+          continue;
+       }
+    }
+@@ -744,10 +785,10 @@
+       new.end = *offset + block_size;
+       old.u64 = __sync_lock_test_and_set(&pool->block.u64, new.u64);
+       if (old.next != block.next)
+-         futex_wake(&pool->block.end, INT32_MAX);
++         anv_allocator_wake_u32(&pool->block.end);
+       return result;
+    } else {
+-      futex_wait(&pool->block.end, block.end, NULL);
++      anv_allocator_wait_u32(&pool->block.end, block.end);
+       goto restart;
+    }
+ }

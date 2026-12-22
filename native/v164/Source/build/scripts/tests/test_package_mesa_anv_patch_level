@@ -1,0 +1,308 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+[[ $# -eq 0 ]] || {
+	echo "Usage: $0" >&2
+	exit 2
+}
+
+script=$(cd "$(dirname "$0")/.." && pwd)/package_mesa_anv_from_library
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+jam_recipe="$root/build/jam/packages/MesaANV"
+image_recipe="$root/build/jam/images/HaikuImage"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/mesa-anv-patch-level.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+cat > "$tmp/package-tool" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+if [[ ${1:-} == extract ]]; then
+	[[ ${2:-} == -C && -n ${3:-} && -n ${4:-} ]]
+	destination=$3
+	archive=$4
+	mkdir -p "$destination/lib"
+	cp "$archive" "$destination/lib/libvulkan_intel.so"
+	exit 0
+fi
+[[ ${1:-} == create ]]
+output=${!#}
+contents=""
+while [[ $# -gt 0 ]]; do
+	if [[ $1 == -C ]]; then contents=$2; shift 2; else shift; fi
+done
+[[ -n $contents && -f $contents/lib/libvulkan_intel.so ]]
+if [[ ${MUTATE_STAGED:-0} == 1 ]]; then
+	printf '\0TEST_STAGED_DSO_MUTATION' >> "$contents/lib/libvulkan_intel.so"
+fi
+cp "$contents/lib/libvulkan_intel.so" "$output"
+touch "$PACKAGE_TOOL_CALLED"
+EOF
+chmod +x "$tmp/package-tool"
+export PACKAGE_TOOL_CALLED="$tmp/package-tool-called"
+
+printf 'old Mesa ANV library\n' > "$tmp/stale.so"
+if "$script" "$tmp/stale.so" "$tmp/stale.hpkg" "$tmp/package-tool" \
+	> "$tmp/stale.stdout" 2> "$tmp/stale.stderr"; then
+	echo "Stale Mesa ANV library unexpectedly packaged" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0032 failed-bind cleanup marker' "$tmp/stale.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" ]]
+
+printf 'libvulkan_intel\0RENKUOS_ANV_PATCH_0032_BIND_RETRY\0' > "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0064.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0064.stdout" 2> "$tmp/missing-0064.stderr"; then
+	echo "ANV library without the 0064 capture marker unexpectedly packaged" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0064 opt-in shader upload capture marker' \
+	"$tmp/missing-0064.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" ]]
+
+printf '\0RENKUOS_ANV_PATCH_0064_SHADER_UPLOAD\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0065.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0065.stdout" 2> "$tmp/missing-0065.stderr"; then
+	echo "ANV library without the 0065 tar-writer marker unexpectedly packaged" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0065 MDA writer error propagation marker' \
+	"$tmp/missing-0065.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" ]]
+
+printf '\0RENKUOS_ANV_PATCH_0065_MDA_WRITE_ERRORS\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0066.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0066.stdout" 2> "$tmp/missing-0066.stderr"; then
+	echo "ANV library without the 0066 private-RCS marker unexpectedly packaged" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0066 exact private-RCS gate marker' "$tmp/missing-0066.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" ]]
+printf '\0RENKUOS_ANV_PATCH_0066_PRIVATE_RCS_GATE\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0067.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0067.stdout" 2> "$tmp/missing-0067.stderr"; then
+	echo "ANV library without the 0067 explicit MDA path marker unexpectedly packaged" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0067 explicit MDA output directory marker' \
+	"$tmp/missing-0067.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" ]]
+printf '\0RENKUOS_ANV_PATCH_0067_EXPLICIT_MDA_DIR\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0068.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0068.stdout" 2> "$tmp/missing-0068.stderr"; then
+	echo "ANV library without the 0068 upload-only capture marker unexpectedly packaged" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0068 bounded upload-only capture marker' \
+	"$tmp/missing-0068.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" ]]
+printf '\0RENKUOS_ANV_PATCH_0068_UPLOAD_ONLY_CAPTURE\0' >> "$tmp/current.so"
+for missing in transport opt-in; do
+	if "$script" "$tmp/current.so" "$tmp/missing-$missing.hpkg" "$tmp/package-tool" \
+		> "$tmp/missing-$missing.stdout" 2> "$tmp/missing-$missing.stderr"; then
+		echo "Packaged an incomplete private backend" >&2
+		exit 1
+	fi
+	grep -Fq 'lacks the Mesa 0069 private render transport' "$tmp/missing-$missing.stderr"
+	[[ ! -e "$PACKAGE_TOOL_CALLED" ]]
+	if [[ $missing == transport ]]; then
+		printf '\0RENKUOS_ANV_PATCH_0069_PRIVATE_TRANSPORT\0' >> "$tmp/current.so"
+	fi
+done
+printf '\0RENKUOS_PRIVATE_RCS\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0070.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0070.stdout" 2> "$tmp/missing-0070.stderr"; then
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0070 internal fragment capture' "$tmp/missing-0070.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" ]]
+printf '\0RENKUOS_ANV_PATCH_0070_INTERNAL_FS_UPLOAD\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0071.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0071.stdout" 2> "$tmp/missing-0071.stderr"; then
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0071 presentation timing marker' "$tmp/missing-0071.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" ]]
+printf '\0RENKUOS_ANV_PATCH_0071_PRESENT_TIMING\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0072.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0072.stdout" 2> "$tmp/missing-0072.stderr"; then
+	echo "Package accepted a pre-0072 ANV library" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0072 retrace publication marker' "$tmp/missing-0072.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" && ! -e "$tmp/missing-0072.hpkg" ]]
+printf '\0RENKUOS_ANV_PATCH_0072_RETRACE_PUBLICATION\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0073.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0073.stdout" 2> "$tmp/missing-0073.stderr"; then
+	echo "Package accepted a pre-0073 ANV library" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0073 batch count marker' "$tmp/missing-0073.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" && ! -e "$tmp/missing-0073.hpkg" ]]
+printf '\0RENKUOS_ANV_PATCH_0073_BATCH_COUNT\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0074.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0074.stdout" 2> "$tmp/missing-0074.stderr"; then
+	echo "Package accepted a pre-0074 ANV library" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0074 linear primary marker' "$tmp/missing-0074.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" && ! -e "$tmp/missing-0074.hpkg" ]]
+printf '\0RENKUOS_ANV_PATCH_0074_LINEAR_PRIMARY\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0075.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0075.stdout" 2> "$tmp/missing-0075.stderr"; then
+	echo "Package accepted a pre-0075 ANV library" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0075 transfer trace marker' "$tmp/missing-0075.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" && ! -e "$tmp/missing-0075.hpkg" ]]
+printf '\0RENKUOS_ANV_PATCH_0075_TRANSFER_TRACE\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0076.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0076.stdout" 2> "$tmp/missing-0076.stderr"; then
+	echo "Package accepted a pre-0076 ANV library" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0076 frame state marker' "$tmp/missing-0076.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" && ! -e "$tmp/missing-0076.hpkg" ]]
+printf '\0RENKUOS_ANV_PATCH_0076_FRAME_STATE\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0077.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0077.stdout" 2> "$tmp/missing-0077.stderr"; then
+	echo "Package accepted a pre-0077 ANV library" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0077 mesh state marker' "$tmp/missing-0077.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" && ! -e "$tmp/missing-0077.hpkg" ]]
+printf '\0RENKUOS_ANV_PATCH_0077_MESH_STATE\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0080.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0080.stdout" 2> "$tmp/missing-0080.stderr"; then
+	echo "Package accepted a pre-0080 ANV library" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0080 submission diagnostics marker' "$tmp/missing-0080.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" && ! -e "$tmp/missing-0080.hpkg" ]]
+printf '\0RENKUOS_ANV_PATCH_0080_SUBMISSION_DIAGNOSTICS\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0081.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0081.stdout" 2> "$tmp/missing-0081.stderr"; then
+	echo "Package accepted a pre-0081 ANV library" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0081 bounded primary marker' "$tmp/missing-0081.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" && ! -e "$tmp/missing-0081.hpkg" ]]
+printf '\0RENKUOS_ANV_PATCH_0081_BOUNDED_PRIMARY\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0082.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0082.stdout" 2> "$tmp/missing-0082.stderr"; then
+	echo "Package accepted a pre-0082 ANV library" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0082 vertex constant select marker' "$tmp/missing-0082.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" && ! -e "$tmp/missing-0082.hpkg" ]]
+printf '\0RENKUOS_ANV_PATCH_0082_VERTEX_CONSTANT_SELECT\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0083.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0083.stdout" 2> "$tmp/missing-0083.stderr"; then
+	echo "Package accepted a pre-0083 ANV library" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0083 dword pairs marker' "$tmp/missing-0083.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" && ! -e "$tmp/missing-0083.hpkg" ]]
+printf '\0RENKUOS_ANV_PATCH_0083_DWORD_PAIRS\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0084.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0084.stdout" 2> "$tmp/missing-0084.stderr"; then
+	echo "Package accepted a pre-0084 ANV library" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0084 bounded frame extents marker' "$tmp/missing-0084.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" && ! -e "$tmp/missing-0084.hpkg" ]]
+printf '\0RENKUOS_ANV_PATCH_0084_BOUNDED_FRAME_EXTENTS\0' >> "$tmp/current.so"
+if "$script" "$tmp/current.so" "$tmp/missing-0085.hpkg" "$tmp/package-tool" \
+	> "$tmp/missing-0085.stdout" 2> "$tmp/missing-0085.stderr"; then
+	echo "Package accepted a pre-0085 ANV library" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0085 frame attachment tiling marker' "$tmp/missing-0085.stderr"
+[[ ! -e "$PACKAGE_TOOL_CALLED" && ! -e "$tmp/missing-0085.hpkg" ]]
+printf '\0RENKUOS_ANV_PATCH_0085_FRAME_ATTACHMENT_TILING\0' >> "$tmp/current.so"
+"$script" "$tmp/current.so" "$tmp/current.hpkg" "$tmp/package-tool" >/dev/null
+[[ -e "$PACKAGE_TOOL_CALLED" ]]
+cmp "$tmp/current.so" "$tmp/current.hpkg"
+grep -aFq 'RENKUOS_ANV_PATCH_0064_SHADER_UPLOAD' "$tmp/current.hpkg"
+grep -aFq 'RENKUOS_ANV_PATCH_0065_MDA_WRITE_ERRORS' "$tmp/current.hpkg"
+grep -aFq 'RENKUOS_ANV_PATCH_0066_PRIVATE_RCS_GATE' "$tmp/current.hpkg"
+grep -aFq 'RENKUOS_ANV_PATCH_0067_EXPLICIT_MDA_DIR' "$tmp/current.hpkg"
+grep -aFq 'RENKUOS_ANV_PATCH_0068_UPLOAD_ONLY_CAPTURE' "$tmp/current.hpkg"
+[[ -f "$tmp/current.hpkg.build-note.json" ]]
+python3 - "$tmp/current.hpkg.build-note.json" "$tmp/current.so" "$tmp/current.hpkg" <<'PYNOTE'
+import hashlib
+import json
+import pathlib
+import sys
+
+note_path, library_path, package_path = map(pathlib.Path, sys.argv[1:])
+note = json.loads(note_path.read_text(encoding="utf-8"))
+assert note["schema"] == "renkuos.mesa_anv_build_note.v1"
+assert note["anv_library_sha256"] == hashlib.sha256(library_path.read_bytes()).hexdigest()
+assert note["package"]["sha256"] == hashlib.sha256(package_path.read_bytes()).hexdigest()
+assert note["package_stage_matches_validated_library"] is True
+names = {entry["name"] for entry in note["patch_series"]}
+assert "0064-anv-renkuos-capture-uploaded-shader-code.patch" in names
+assert "0065-anv-mda-propagate-tar-write-errors.patch" in names
+assert "0070-anv-capture-blorp-internal-shader-uploads.patch" in names
+assert "0071-renkuos-bounded-present-timing.patch" in names
+assert "0069-anv-restore-private-render-transport.patch" in names
+assert len(names) == len(note["patch_series"]) == 59
+assert note["patch_series"][-12]["name"] == "0072-renkuos-retrace-publication.patch"
+assert note["patch_series"][-11]["name"] == "0073-anv-trace-rejected-batch-count.patch"
+assert note["patch_series"][-10]["name"] == "0074-anv-linear-primary.patch"
+assert note["patch_series"][-9]["name"] == "0075-anv-transfer-trace.patch"
+assert note["patch_series"][-8]["name"] == "0076-anv-frame-state.patch"
+assert note["patch_series"][-7]["name"] == "0077-anv-mesh-state.patch"
+assert note["patch_series"][-6]["name"] == "0080-anv-submission-diagnostics.patch"
+assert note["patch_series"][-5]["name"] == "0081-anv-bounded-primary.patch"
+assert note["patch_series"][-4]["name"] == "0082-anv-vertex-constant-select.patch"
+assert note["patch_series"][-3]["name"] == "0083-anv-dword-pairs.patch"
+assert note["patch_series"][-2]["name"] == "0084-wsi-bounded-frame-extents.patch"
+assert note["patch_series"][-1]["name"] == "0085-anv-frame-attachment-tiling.patch"
+assert note["required_binary_markers"][-7]["value"] == "RENKUOS_ANV_PATCH_0077_MESH_STATE"
+assert note["required_binary_markers"][-6]["value"] == "RENKUOS_ANV_PATCH_0080_SUBMISSION_DIAGNOSTICS"
+assert note["required_binary_markers"][-5]["value"] == "RENKUOS_ANV_PATCH_0081_BOUNDED_PRIMARY"
+assert note["required_binary_markers"][-4]["value"] == "RENKUOS_ANV_PATCH_0082_VERTEX_CONSTANT_SELECT"
+assert note["required_binary_markers"][-3]["value"] == "RENKUOS_ANV_PATCH_0083_DWORD_PAIRS"
+assert note["required_binary_markers"][-2]["value"] == "RENKUOS_ANV_PATCH_0084_BOUNDED_FRAME_EXTENTS"
+assert note["required_binary_markers"][-1]["value"] == "RENKUOS_ANV_PATCH_0085_FRAME_ATTACHMENT_TILING"
+assert note["required_binary_markers"][-8]["value"] == "RENKUOS_ANV_PATCH_0076_FRAME_STATE"
+assert len(note["required_binary_markers"]) == 21
+assert note["required_binary_markers"][-13]["value"] == "RENKUOS_ANV_PATCH_0071_PRESENT_TIMING"
+assert note["required_binary_markers"][-12]["value"] == "RENKUOS_ANV_PATCH_0072_RETRACE_PUBLICATION"
+assert note["required_binary_markers"][-11]["value"] == "RENKUOS_ANV_PATCH_0073_BATCH_COUNT"
+assert note["required_binary_markers"][-10]["value"] == "RENKUOS_ANV_PATCH_0074_LINEAR_PRIMARY"
+assert note["required_binary_markers"][-9]["value"] == "RENKUOS_ANV_PATCH_0075_TRANSFER_TRACE"
+assert "ANV_DEBUG=shader-dump" in note["capture_runtime_default"]
+PYNOTE
+
+export MUTATE_STAGED=1
+if "$script" "$tmp/current.so" "$tmp/mutated-stage.hpkg" "$tmp/package-tool" \
+	> "$tmp/mutated-stage.stdout" 2> "$tmp/mutated-stage.stderr"; then
+	echo "Package tool staged-library mutation unexpectedly passed" >&2
+	exit 1
+fi
+unset MUTATE_STAGED
+grep -Fq 'modified the staged ANV library after validation' \
+	"$tmp/mutated-stage.stderr"
+
+grep -Fq 'ValidateMesaANVLibrary $(mesaANVValidation)' "$jam_recipe"
+grep -Fq 'Always $(mesaANVValidation)' "$jam_recipe"
+grep -Fq 'Depends $(mesaANVPackage) : $(mesaANVValidation)' "$jam_recipe"
+if grep -Fq 'AddFilesToPackage data mesa_anv : $(mesaANVValidation)' "$jam_recipe"; then
+	echo "Build-note metadata must stay outside the runtime package" >&2
+	exit 1
+fi
+grep -Fq -- '--library "$(2[2])"' "$jam_recipe"
+grep -Fq -- '--package "$(2[1])" --package-tool "$(2[4])"' "$jam_recipe"
+grep -Fq 'WriteMesaANVPackageBuildNote $(mesaANVPackageNote)' "$jam_recipe"
+grep -Fq 'Depends $(HAIKU_IMAGE_CONTAINER_NAME) : mesa_anv.hpkg.build-note.json' \
+	"$image_recipe"
+grep -Fq 'RENKUOS_ANV_PATCH_0065_MDA_WRITE_ERRORS' "$root/build/scripts/check_mesa_anv_patch_level"
+grep -Fq 'RENKUOS_ANV_PATCH_0066_PRIVATE_RCS_GATE' "$root/build/scripts/check_mesa_anv_patch_level"
+grep -Fq 'RENKUOS_ANV_PATCH_0067_EXPLICIT_MDA_DIR' "$root/build/scripts/check_mesa_anv_patch_level"
+grep -Fq 'RENKUOS_ANV_PATCH_0068_UPLOAD_ONLY_CAPTURE' "$root/build/scripts/check_mesa_anv_patch_level"
+
+echo "Mesa ANV packaging requires 0032/0064/0065/0066/0067/0068/0069/0070/0071/0072/0073/0074/0075/0076/0077/0080/0081/0082/0083/0084/0085, writes patch provenance, and detects staged DSO mutation"

@@ -1,0 +1,331 @@
+--- /dev/null
++++ b/src/intel/vulkan/renkuos/renkuos_frame_capture.h
+@@ -0,0 +1,199 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef RENKUOS_FRAME_CAPTURE_H
++#define RENKUOS_FRAME_CAPTURE_H
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++
++/* Reject other command shapes before asking for a single descriptor.
++ * This is a diagnostic for the failed K first frame, never a submission path.
++ * The prefix lists only packet headers in their captured order. */
++static inline unsigned
++renkuos_frame_length(uint32_t h)
++{
++   return h == 0 || h == 0x05000000 || h == 0x680b0000 ||
++          h == 0x69041310 ? 1 : 2 + (h & 255);
++}
++
++static inline bool
++renkuos_frame_shape(const uint32_t *w, size_t n)
++{
++   static const uint32_t prefix[] = {
++      0x7a000204, 0x7a000204, 0x69041310, 0x61010014, 0x7a000004,
++      0x7a000004, 0x79000002, 0x78080007, 0x78090003, 0x680b0000,
++      0x784a0000, 0x78560001, 0x78490001, 0x78490001, 0x780c0000,
++      0x784b0000, 0x78580001, 0x78590001, 0x785a0001, 0x785b0001,
++      0x780e0000, 0x784e0002, 0x78710002, 0x780d0000, 0x78180000,
++      0x78100007, 0x781b0007, 0x781c0003, 0x781d0009, 0x781e0003,
++      0x78110008, 0x78120002, 0x78130002, 0x78500003, 0x781f0004,
++      0x78140000, 0x7820000a, 0x784f0000, 0x78230000, 0x786c0004,
++      0x786d1f00, 0x78260000, 0x78270000, 0x78280000, 0x78290000,
++      0x782a0000, 0x78050006, 0x78060006, 0x78070003, 0x78040001,
++      0x7a000004, 0x7b000005, 0x78050006, 0x78060006, 0x78070003,
++      0x78040001, 0x7a000004, 0x7a000204, 0x7a000004, 0x79000002,
++      0x78080007, 0x78090005, 0x680b0000, 0x784a0000, 0x78560001,
++      0x78490001, 0x78490001, 0x78490001, 0x780c0000, 0x784b0000,
++      0x78580001, 0x78590001, 0x785a0001, 0x785b0001, 0x78240000,
++      0x784d0000, 0x780e0000, 0x784e0002, 0x78710002, 0x780d0000,
++      0x78180000, 0x78100007, 0x781b0007, 0x781c0003, 0x781d0009,
++      0x781e0003, 0x78110008, 0x78120002, 0x78130002, 0x78500003,
++      0x781f0004, 0x78140000, 0x7820000a, 0x784f0000, 0x78230000,
++      0x786c0004, 0x786d1f00, 0x78260000, 0x78270000, 0x78280000,
++      0x78290000, 0x782a0000, 0x78050006, 0x78060006, 0x78070003,
++      0x78040001, 0x7a000004, 0x7b000005, 0x78050006, 0x78060006,
++      0x78070003, 0x78040001, 0x7a000004, 0x7a000004, 0x78580001,
++      0x78590001, 0x785a0001, 0x785b0001, 0x78490001, 0x784a0000,
++      0x78560001, 0x78550003, 0x78100007, 0x781b0007, 0x781d0009,
++      0x680b0000, 0x781f0004, 0x78510009, 0x7820000a, 0x784f0000,
++      0x78120002, 0x781e0003, 0x78210000, 0x78230000, 0x780f0000,
++      0x784b0000, 0x78090001, 0x781c0003, 0x78110008, 0x78130002,
++      0x78500003, 0x780d0000, 0x780e0000, 0x78180000, 0x784e0002,
++      0x78710002, 0x780c0200, 0x786c0004, 0x78140000, 0x784d0000,
++      0x78240000, 0x78170409, 0x786d0100, 0x782f0000, 0x782a0000,
++      0x79000002, 0x7b000808, 0x7a000204, 0x7a000004, 0x79000002,
++      0x78080007, 0x78090003, 0x680b0000, 0x784a0000, 0x78560001,
++      0x78490001, 0x78490001, 0x780c0000, 0x784b0000, 0x78580001,
++      0x78590001, 0x785a0001, 0x785b0001, 0x780e0000, 0x784e0002,
++      0x78710002, 0x780d0000, 0x78180000, 0x78100007, 0x781b0007,
++      0x781c0003, 0x781d0009, 0x781e0003, 0x78110008, 0x78120002,
++      0x78130002, 0x78500003, 0x781f0004, 0x78140000, 0x7820000a,
++      0x784f0000, 0x78230000, 0x786c0004, 0x786d1f00, 0x78260000,
++      0x78270000, 0x78280000, 0x78290000, 0x782a0000, 0x78050006,
++      0x78060006, 0x78070003, 0x78040001, 0x7a000004, 0x7b000005,
++      0x7a000004, 0x79000002, 0x78080007, 0x78090005, 0x680b0000,
++      0x784a0000, 0x78560001, 0x78490001, 0x78490001, 0x78490001,
++      0x780c0000, 0x784b0000, 0x78580001, 0x78590001, 0x785a0001,
++      0x785b0001, 0x78240000, 0x784d0000, 0x780e0000, 0x784e0002,
++      0x78710002, 0x780d0000, 0x78180000, 0x78100007, 0x781b0007,
++      0x781c0003, 0x781d0009, 0x781e0003, 0x78110008, 0x78120002,
++      0x78130002, 0x78500003, 0x781f0004, 0x78140000, 0x7820000a,
++      0x784f0000, 0x78230000, 0x786c0004, 0x786d1f00, 0x78260000,
++      0x78270000, 0x78280000, 0x78290000, 0x782a0000, 0x78050006,
++      0x78060006, 0x78070003, 0x78040001, 0x7a000004, 0x7b000005,
++      0x78050006, 0x78060006, 0x78070003, 0x78040001, 0x7a000004,
++      0x7a000004, 0x78080003, 0x78580001, 0x78590001, 0x785a0001,
++      0x785b0001, 0x784a0000, 0x78560001, 0x78550003, 0x78100007,
++      0x781b0007, 0x781d0009, 0x680b0000, 0x781f0004, 0x78510009,
++      0x7820000a, 0x784f0000, 0x78120002, 0x781e0003, 0x78210000,
++      0x78230000, 0x784b0000, 0x78090003, 0x78490001, 0x78490001,
++      0x781c0003, 0x78110008, 0x78130002, 0x78500003, 0x780d0000,
++      0x780e0000, 0x78180000, 0x784e0002, 0x78710002, 0x780c0200,
++      0x786c0004, 0x780a0003, 0x78140000, 0x784d0000, 0x78240000,
++   };
++   static const uint32_t tail[] = {
++      0x7a000204, 0x7a000004, 0x7a000004, 0x7a000004, 0x05000000
++   };
++   size_t i = 0;
++   if (!w || n != 24046)
++      return false;
++   for (size_t p = 0; p < sizeof(prefix)/sizeof(*prefix); ++p) {
++      if (i >= n || w[i] != prefix[p])
++         return false;
++      if (w[i] == 0x7b000005 &&
++          (n-i < 7 || w[i+1] != 15 || w[i+2] != 3 || w[i+3] ||
++           w[i+4] != 1 || w[i+5] || w[i+6]))
++         return false;
++      if (w[i] == 0x7b000808 &&
++          (n-i < 10 || w[i+1] || w[i+2] != 3 || w[i+3] ||
++           w[i+4] != 1 || w[i+5] || w[i+6] || w[i+7] || w[i+8] || w[i+9]))
++         return false;
++      i += renkuos_frame_length(w[i]);
++   }
++   if (i != 1361)
++      return false;
++   for (unsigned draw = 0; draw < 596; ++draw) {
++      static const uint32_t headers[] = {
++         0x78150409, 0x78170409, 0x78260000, 0x782f0000,
++         0x782a0000, 0x79000002, 0x7b000808
++      };
++      for (unsigned j = 0; j < 7; ++j) {
++         if (draw >= 2 && (j == 3 || j == 4))
++            continue;
++         if (i < n && w[i] == 0)
++            ++i;
++         if (i >= n || w[i] != headers[j])
++            return false;
++         if (j == 6 && (n-i < 10 || w[i+1] != 256 || w[i+2] != 6 ||
++                        w[i+3] || w[i+4] != 1 || w[i+5] || w[i+6] ||
++                        w[i+7] || w[i+8] || w[i+9]))
++            return false;
++         i += renkuos_frame_length(w[i]);
++      }
++   }
++   for (unsigned j = 0; j < 5; ++j) {
++      if (i >= n || w[i] != tail[j])
++         return false;
++      i += renkuos_frame_length(w[i]);
++   }
++   return i == n;
++}
++
++static inline bool
++renkuos_capture_frame(const uint32_t *w, size_t bytes,
++   bool (*read_state)(void *, unsigned, unsigned, uint64_t, uint32_t, void *),
++   void *ctx)
++{
++   if (!read_state || bytes != 96184 || !renkuos_frame_shape(w, bytes/4))
++      return false;
++   const uint32_t *sba = w + 13;
++   if ((sba[4] & 4095) != 65 || (sba[6] & 4095) != 65 ||
++       sba[5] > 65535 || sba[7] > 65535 || (sba[13] & 4095) != 1)
++      return false;
++   const uint64_t surface = ((uint64_t)sba[5] << 32) | (sba[4] & ~4095u);
++   const uint64_t dynamic = ((uint64_t)sba[7] << 32) | (sba[6] & ~4095u);
++   const uint64_t dyn_size = sba[13] & ~4095u;
++   const uint64_t limit = UINT64_C(1) << 48;
++   if (!surface || !dynamic || !dyn_size)
++      return false;
++   unsigned vs = 0, ps = 0, tables = 0, samplers = 0;
++   uint32_t data[16];
++   for (unsigned i = 0; i < bytes/4; i += renkuos_frame_length(w[i])) {
++      const uint32_t h = w[i];
++      if (h == 0x78100007 || h == 0x7820000a) {
++         const unsigned count = (w[i+3] >> 18) & 255;
++         if (h == 0x78100007)
++            vs = count;
++         else
++            ps = count;
++         continue;
++      }
++      if (h == 0x78260000 || h == 0x782a0000) {
++         const unsigned entries = h == 0x78260000 ? vs : ps;
++         if (!entries && h == 0x78260000)
++            continue;
++         const uint32_t offset = w[i+1];
++         uint32_t table[3] = {0};
++         if ((offset & 0xffff001f) || !entries || entries > 3 ||
++             (h == 0x78260000 && entries != 2) ||
++             surface + offset + entries*4 > limit ||
++             !read_state(ctx, 2, i, surface+offset, entries*4, table))
++            return false;
++         ++tables;
++         for (unsigned j = 0; j < entries; ++j) {
++            if (!table[j])
++               continue;
++            if ((table[j] & 63) || surface + table[j] + 64 > limit ||
++                !read_state(ctx, 4, i, surface+table[j], 64, data))
++               return false;
++         }
++         continue;
++      }
++      unsigned length, align, flags = 0, kind = 1;
++      switch (h) {
++      case 0x780e0000: length = 24; align = 64; flags = 1; break;
++      case 0x78240000: length = 12; align = 64; flags = 1; break;
++      case 0x78230000: length = 8; align = 32; break;
++      case 0x78210000: length = 64; align = 64; break;
++      case 0x780f0000: length = 8; align = 32; break;
++      case 0x782f0000: length = 16; align = 32; kind = 3; ++samplers; break;
++      default: continue;
++      }
++      const uint32_t offset = w[i+1] & ~(align-1);
++      if ((w[i+1] & (align-1)) != flags || offset >= dyn_size ||
++          length > dyn_size-offset || dynamic + offset + length > limit ||
++          !read_state(ctx, kind, i, dynamic+offset, length, data))
++         return false;
++   }
++   return tables == 603 && samplers == 3;
++}
++#endif
+--- a/src/intel/vulkan/renkuos/renkuos_transfer_trace.h
++++ b/src/intel/vulkan/renkuos/renkuos_transfer_trace.h
+@@ -3,10 +3,12 @@
+ #define RENKUOS_TRANSFER_TRACE_H
+ 
+ #include "renkuos_transfer_capture.h"
++#include "renkuos_frame_capture.h"
+ 
+ struct renkuos_trace_state {
+    struct anv_device *device;
+    unsigned records;
++   bool frame;
+ };
+ 
+ /* Called synchronously under device->mutex, which also serializes pool
+@@ -19,8 +21,8 @@
+ {
+    struct renkuos_trace_state *trace = data;
+    const uint64_t limit = UINT64_C(1) << 48;
+-   if (!out || !len || len > 128 || kind >= 6 || draw == 0 || draw > 128 ||
+-       trace->records >= 6 * 128 || addr >= limit || len > limit - addr)
++   if (!out || !len || len > 128 || kind >= 6 || draw == 0 || draw > (trace->frame ? 24045 : 128) ||
++       trace->records >= (trace->frame ? 1830 : 6 * 128) || addr >= limit || len > limit - addr)
+       return false;
+ 
+    struct anv_device *dev = trace->device;
+@@ -28,24 +30,28 @@
+       kind == 2 ? &dev->binding_table_pool.block_pool :
+       kind >= 4 ? &dev->internal_surface_state_pool.block_pool :
+                   &dev->dynamic_state_pool.block_pool;
+-   if (pool->nbos > ANV_MAX_BLOCK_POOL_BOS)
+-      return false;
+-
+    const struct anv_bo *match = NULL;
+    uint64_t offset = 0;
+-   for (unsigned i = 0; i < pool->nbos; ++i) {
+-      const struct anv_bo *bo = pool->bos[i];
+-      if (!bo)
++   const unsigned pools = trace->frame && kind == 4 ? 2 : 1;
++   for (unsigned which = 0; which < pools; ++which) {
++      if (which)
++         pool = &dev->bindless_surface_state_pool.block_pool;
++      if (pool->nbos > ANV_MAX_BLOCK_POOL_BOS)
+          return false;
+-      const uint64_t base = bo->offset & (limit - 1);
+-      if (addr < base || addr - base >= bo->size)
+-         continue;
+-      offset = addr - base;
+-      if (match || !bo->map || !bo->gem_handle || !base ||
+-          bo->size > limit - base || len > bo->size - offset ||
+-          offset >= bo->actual_size || len > bo->actual_size - offset)
+-         return false;
+-      match = bo;
++      for (unsigned i = 0; i < pool->nbos; ++i) {
++         const struct anv_bo *bo = pool->bos[i];
++         if (!bo)
++            return false;
++         const uint64_t base = bo->offset & (limit - 1);
++         if (addr < base || addr - base >= bo->size)
++            continue;
++         offset = addr - base;
++         if (match || !bo->map || !bo->gem_handle || !base ||
++             bo->size > limit - base || len > bo->size - offset ||
++             offset >= bo->actual_size || len > bo->actual_size - offset)
++            return false;
++         match = bo;
++      }
+    }
+    if (!match)
+       return false;
+@@ -59,8 +65,9 @@
+       text[2 * i + 1] = digits[byte & 15];
+    }
+    text[2 * len] = 0;
+-   if (fprintf(stderr, "RenkuOS ANV transfer draw=%u kind=%u handle=%"PRIu32
++   if (fprintf(stderr, "RenkuOS ANV %s=%u kind=%u handle=%"PRIu32
+                " addr=0x%"PRIx64" bytes=%"PRIu32" data=%s\n",
++               trace->frame ? "frame_state dword" : "transfer draw",
+                draw, kind, match->gem_handle, addr, len, text) < 0)
+       return false;
+    ++trace->records;
+@@ -73,7 +80,7 @@
+ {
+    if (!debug_get_bool_option("RENKUOS_ANV_TRANSFER_TRACE", false))
+       return;
+-   struct renkuos_trace_state trace = { dev, 0 };
++   struct renkuos_trace_state trace = { dev, 0, false };
+    fprintf(stderr, "RENKUOS_ANV_PATCH_0075_TRANSFER_TRACE\n");
+    fprintf(stderr, "RenkuOS ANV transfer begin bytes=%zu\n", bytes);
+    const bool ok = renkuos_capture_transfers(words, bytes, renkuos_trace_record,
+@@ -82,4 +89,17 @@
+            trace.records, ok ? 1u : 0u);
+ }
+ 
++static void
++renkuos_trace_frame(struct anv_device *dev, const uint32_t *words, size_t bytes)
++{
++   if (!debug_get_bool_option("RENKUOS_ANV_FRAME_STATE", false))
++      return;
++   struct renkuos_trace_state trace = { dev, 0, true };
++   fprintf(stderr, "RenkuOS ANV frame_state begin bytes=%zu RENKUOS_ANV_PATCH_0076_FRAME_STATE\n", bytes);
++   const bool ok = renkuos_capture_frame(words, bytes, renkuos_trace_record,
++                                         &trace);
++   fprintf(stderr, "RenkuOS ANV frame_state end records=%u complete=%u\n",
++           trace.records, ok ? 1u : 0u);
++}
++
+ #endif
+--- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
++++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
+@@ -556,6 +556,18 @@
+              failure.operation_status == status && !failure.cleanup_stage &&
+              !failure.cleanup_status)
+             renkuos_trace_transfers(queue->device, words, command_size);
++         if (linear_primary && !request.sequence && command_size == 96184 &&
++             request.failure_stage == INTEL_RENDER_QUEUE_FAILURE_STREAM_ANALYSIS &&
++             info_status == B_OK && failure.struct_size == sizeof(failure) &&
++             failure.abi_version == request.abi_version &&
++             failure.queue_handle == request.queue_handle &&
++             failure.failure_stage == request.failure_stage &&
++             failure.flags == 15 && failure.operation_status == status &&
++             failure.operation_result == 6 && failure.result_kind == 3 &&
++             failure.detail_kind == 3 && failure.detail1 == 0 &&
++             failure.detail0 == UINT64_C(0x78050006000000f8) &&
++             !failure.cleanup_stage && !failure.cleanup_status)
++            renkuos_trace_frame(queue->device, words, command_size);
+       }
+       return result;
+    }

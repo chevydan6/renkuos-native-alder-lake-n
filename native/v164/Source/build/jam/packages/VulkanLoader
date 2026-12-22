@@ -1,0 +1,54 @@
+if $(TARGET_PACKAGING_ARCH) != x86_64 {
+	Exit "The RenkuOS Vulkan loader package currently supports x86_64 only." ;
+}
+
+local requiredBuildVariable ;
+if ! $(HAIKU_VULKAN_LOADER_TOOLCHAIN_FILE) {
+	HAIKU_VULKAN_LOADER_TOOLCHAIN_FILE = [ FDirName $(HAIKU_TOP)
+		3rdparty vulkan-loader toolchain-haiku-x86_64.cmake ] ;
+}
+for requiredBuildVariable in
+	HAIKU_VULKAN_LOADER_SOURCE
+	HAIKU_VULKAN_LOADER_CMAKE
+	HAIKU_VULKAN_LOADER_NINJA
+	HAIKU_VULKAN_HEADERS_DIR
+{
+	if ! $($(requiredBuildVariable)) {
+		Exit "Set $(requiredBuildVariable) to build the Vulkan loader package." ;
+	}
+}
+
+local vulkanLoaderPackage = vulkan_loader.hpkg ;
+HaikuPackage $(vulkanLoaderPackage) ;
+
+local vulkanLoaderLibrary =
+	<vulkan-loader>libvulkan.so.1.4.363 ;
+local vulkanLoaderBuildDir = [ FDirName $(HAIKU_OUTPUT_DIR) objects
+	$(TARGET_PACKAGING_ARCH) vulkan-loader ] ;
+MakeLocate $(vulkanLoaderLibrary) : $(vulkanLoaderBuildDir) ;
+
+local vulkanLoaderBuilder = [ FDirName $(HAIKU_TOP) 3rdparty
+	vulkan-loader build-haiku-loader ] ;
+Depends $(vulkanLoaderLibrary) : $(vulkanLoaderBuilder)
+	[ FDirName $(HAIKU_TOP) 3rdparty vulkan-loader patches 1.4.363
+		0001-haiku-core-runtime.patch ] ;
+Always $(vulkanLoaderLibrary) ;
+
+actions BuildVulkanLoader
+{
+	"$(HAIKU_TOP)/3rdparty/vulkan-loader/build-haiku-loader" \
+		"$(HAIKU_VULKAN_LOADER_SOURCE)" \
+		"$(HAIKU_VULKAN_LOADER_CMAKE)" \
+		"$(HAIKU_VULKAN_LOADER_NINJA)" \
+		"$(HAIKU_VULKAN_LOADER_TOOLCHAIN_FILE)" \
+		"$(HAIKU_VULKAN_HEADERS_DIR)" \
+		"$(1)"
+}
+
+BuildVulkanLoader $(vulkanLoaderLibrary) : $(vulkanLoaderBuilder) ;
+
+AddFilesToPackage lib : $(vulkanLoaderLibrary) : libvulkan.so.1.4.363 ;
+AddSymlinkToPackage lib : libvulkan.so.1.4.363 : libvulkan.so.1 ;
+AddSymlinkToPackage lib : libvulkan.so.1 : libvulkan.so ;
+
+BuildHaikuPackage $(vulkanLoaderPackage) : vulkan_loader ;

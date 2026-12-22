@@ -1,0 +1,11 @@
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -459,7 +459,7 @@
+         'tests/anv_slab_bo_test.cpp',
+         anv_entrypoints[0]
+       ],
+-      c_args : [ sse2_args ],
++      c_args : anv_flags + [ sse2_args ],
+       link_with : libvulkan_intel_test,
+       dependencies : [
+         idep_gtest, idep_intel_driver_ds, anv_deps,

@@ -1,0 +1,139 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+[[ $# -ge 1 && $# -le 2 ]] || {
+	echo "Usage: $0 <libvulkan_intel.so> [validated-stamp]" >&2
+	exit 2
+}
+
+library=$(realpath "$1")
+root=$(cd "$(dirname "$0")/../.." && pwd)
+[[ -f "$library" ]] || { echo "Missing ANV library: $library" >&2; exit 1; }
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0032_BIND_RETRY' "$library"; then
+	echo "ANV library lacks the Mesa 0032 failed-bind cleanup marker: $library" >&2
+	echo "Rebuild libvulkan_intel.so from the current RenkuOS Mesa patch series." >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0064_SHADER_UPLOAD' "$library"; then
+	echo "ANV library lacks the Mesa 0064 opt-in shader upload capture marker: $library" >&2
+	echo "Rebuild libvulkan_intel.so from the current RenkuOS Mesa patch series." >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0065_MDA_WRITE_ERRORS' "$library"; then
+	echo "ANV library lacks the Mesa 0065 MDA writer error propagation marker: $library" >&2
+	echo "Rebuild libvulkan_intel.so from the current RenkuOS Mesa patch series." >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0066_PRIVATE_RCS_GATE' "$library"; then
+	echo "ANV library lacks the Mesa 0066 exact private-RCS gate marker: $library" >&2
+	echo "Rebuild libvulkan_intel.so from the current RenkuOS Mesa patch series." >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0067_EXPLICIT_MDA_DIR' "$library"; then
+	echo "ANV library lacks the Mesa 0067 explicit MDA output directory marker: $library" >&2
+	echo "Rebuild libvulkan_intel.so from the current RenkuOS Mesa patch series." >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0068_UPLOAD_ONLY_CAPTURE' "$library"; then
+	echo "ANV library lacks the Mesa 0068 bounded upload-only capture marker: $library" >&2
+	echo "Rebuild libvulkan_intel.so from the current RenkuOS Mesa patch series." >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0069_PRIVATE_TRANSPORT' "$library" ||
+   ! LC_ALL=C grep -aFq 'RENKUOS_PRIVATE_RCS' "$library"; then
+	echo "ANV library lacks the Mesa 0069 private render transport or opt-in" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0070_INTERNAL_FS_UPLOAD' "$library"; then
+	echo "ANV library lacks the Mesa 0070 internal fragment capture" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0071_PRESENT_TIMING' "$library"; then
+	echo "ANV library lacks the Mesa 0071 presentation timing marker" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0072_RETRACE_PUBLICATION' "$library"; then
+	echo "ANV library lacks the Mesa 0072 retrace publication marker" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0073_BATCH_COUNT' "$library"; then
+	echo "ANV library lacks the Mesa 0073 batch count marker" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0074_LINEAR_PRIMARY' "$library"; then
+	echo "ANV library lacks the Mesa 0074 linear primary marker" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0075_TRANSFER_TRACE' "$library"; then
+	echo "ANV library lacks the Mesa 0075 transfer trace marker" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0076_FRAME_STATE' "$library"; then
+	echo "ANV library lacks the Mesa 0076 frame state marker" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0077_MESH_STATE' "$library"; then
+	echo "ANV library lacks the Mesa 0077 mesh state marker" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0080_SUBMISSION_DIAGNOSTICS' "$library"; then
+	echo "ANV library lacks the Mesa 0080 submission diagnostics marker" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0081_BOUNDED_PRIMARY' "$library"; then
+	echo "ANV library lacks the Mesa 0081 bounded primary marker" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0082_VERTEX_CONSTANT_SELECT' "$library"; then
+	echo "ANV library lacks the Mesa 0082 vertex constant select marker" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0083_DWORD_PAIRS' "$library"; then
+	echo "ANV library lacks the Mesa 0083 dword pairs marker" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0084_BOUNDED_FRAME_EXTENTS' "$library"; then
+	echo "ANV library lacks the Mesa 0084 bounded frame extents marker" >&2
+	exit 1
+fi
+
+if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0085_FRAME_ATTACHMENT_TILING' "$library"; then
+	echo "ANV library lacks the Mesa 0085 frame attachment tiling marker" >&2
+	exit 1
+fi
+
+if [[ $# -eq 2 ]]; then
+	if [[ "$2" == *.json ]]; then
+		writer="$root/build/scripts/write_mesa_anv_build_note.py"
+		args=(--library "$library" --output "$2")
+		if [[ -n ${MESA_SOURCE_ARCHIVE:-} ]]; then
+			args+=(--source-archive "$MESA_SOURCE_ARCHIVE")
+		fi
+		python3 "$writer" "${args[@]}"
+	else
+		mkdir -p "$(dirname "$2")"
+		touch "$2"
+	fi
+fi

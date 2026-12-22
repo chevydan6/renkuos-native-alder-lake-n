@@ -1,0 +1,33 @@
+--- a/src/intel/vulkan/anv_nir_lower_driver_values.c
++++ b/src/intel/vulkan/anv_nir_lower_driver_values.c
+@@ -30,4 +30,5 @@
+     * The offset above includes the base and the normal unsigned clamp.
+-    * Require both the dynamic offset and the last valid start to be
+-    * aligned so every possible load selects one complete pair of dwords.
++    * Natural alignment for a vec2 of 32-bit components is four bytes.
++    * Include overlapping pairs unless every clamped address is known
++    * to be aligned to the full load width.
+     */
+@@ -38,8 +39,12 @@
+        b->shader->constant_data_size <= 64 &&
+-       nir_intrinsic_base(intrin) % load_size == 0 &&
+-       nir_intrinsic_align(intrin) >= load_size &&
+-       max_offset % load_size == 0) {
++       nir_intrinsic_base(intrin) % sizeof(uint32_t) == 0 &&
++       nir_intrinsic_align(intrin) >= sizeof(uint32_t) &&
++       max_offset % sizeof(uint32_t) == 0) {
+       const uint8_t *bytes = b->shader->constant_data;
+       nir_def *value = NULL;
+-      for (unsigned i = 0; i <= max_offset; i += load_size) {
++      const unsigned stride =
++         nir_intrinsic_align(intrin) >= load_size &&
++         nir_intrinsic_base(intrin) % load_size == 0 &&
++         max_offset % load_size == 0 ? load_size : sizeof(uint32_t);
++      for (unsigned i = 0; i <= max_offset; i += stride) {
+          uint32_t words[2];
+@@ -52,3 +57,4 @@
+       if (ANV_DEBUG(SHADER_DUMP))
+-         fprintf(stderr, "RENKUOS_ANV_PATCH_0082_VERTEX_CONSTANT_SELECT\n");
++         fprintf(stderr, "RENKUOS_ANV_PATCH_0082_VERTEX_CONSTANT_SELECT\n"
++                         "RENKUOS_ANV_PATCH_0083_DWORD_PAIRS\n");
+       return true;
