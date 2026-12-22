@@ -6,7 +6,7 @@ This project develops a native graphics driver and graphics stack for RenkuOS on
 
 **[Download N100 Setup V164](https://github.com/chevydan6/renkuos-native-alder-lake-n/releases/tag/n100-v164-setup-1)** · [Installation and rollback guide](native/v164/installer/) · Experimental, for compatible offline RenkuOS test volumes only.
 
-**[V164 native driver and Mesa ANV source](native/v164/)** includes the current N100 graphics overlay, checksums, build instructions and test scope. The previous hardware milestones are documented separately from this host-tested build.
+**[V165 integration source based on V164](native/v164/)** includes the current N100 graphics overlay, checksums, build instructions and test scope. The V164 download retains its original package metadata and binaries.
 
 Physical N100 tests have demonstrated native GPU buffer copies and shader rendering. The experimental Vulkan implementation supports a limited set of workloads; recorded tests include image uploads, rendering and readback. This is research software, not a complete or production-ready GPU driver or Vulkan implementation.
 

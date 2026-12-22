@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
-# Intel N100 graphics source • V164
+# Intel N100 graphics source • V165 integration on the V164 base
 
 This directory contains the native graphics changes for the Intel N100
 (8086:46d1) on RenkuOS. The source is public. GPU queue admission is
@@ -46,24 +46,27 @@ git -C "$target" apply -3 --index "$patch"
 ```
 
 The fetch gives git the base blobs it needs for the three-way merge.
-Resolve any conflicts it reports. Against RenkuOS nightly build00127
-(`1c67d1c1fa4b`), 584 files merge cleanly and 9 conflict.
+Resolve any conflicts and review the resulting diff. Build the drivers and
+test the newer tree independently before deployment. A clean apply only
+checks that Git can combine the changes.
 
-The overlay contains 593 added or modified graphics, packaging and test
-files from source revision `5d2cddbbd32aaf36184569e9bfc2497a256ad8e4`.
+The overlay contains 595 graphics, packaging and test
+files from integration revision `71532a8bd623b6fb2db52169a098d20e25af2dd5`.
+The V164 installer still contains the original driver and package metadata.
+For the original overlay use repository commit `8c2b44eb46f04cfc59af82f955d5428b3e9695a5`.
 It omits unrelated media server changes and local operations material.
 The revision identifies the original integration checkout. This repository
 has its own commit history. See [source commit attribution](CONTRIBUTORS.txt).
 Original copyright notices and licenses apply to each file.
 
 With a configured x86_64 Haiku build tree, run
-`jam -j6 intel_memory_owner intel_extreme` from the configured build directory.
+`jam -j6 intel_memory_owner intel_extreme '<agp_gart>intel'` from the configured build directory.
 The Mesa and loader builds are separate. See the [ANV packaging notes](Source/3rdparty/mesa/packaging/)
 and [patch application script](Source/build/scripts/apply_mesa_anv_patches).
 The test harness also uses external capture files. This publication contains
 no game assets, operational logs, private boot images or prebuilt driver binaries.
 
-## Enable GPU command submission
+## Private test admission
 
 Queue admission is disabled by default. The administrator controls it
 through `/boot/system/settings/kernel/drivers/intel_extreme_private_rcs`.
@@ -85,11 +88,36 @@ enabled true
   and an initially empty engine mask. Admission enables the render
   engine. The render device checks the calling team on each ioctl,
   and queue and buffer operations use that open client's session.
-  The memory owner validates submitted commands.
+  The ioctl layer validates requests before dispatch. The memory owner
+  validates submitted commands and resource ranges. The qualification
+  configuration keeps public submission disabled.
 
 The driver reads the settings when evaluating an admission query.
 Successful admission is recorded on the open render-device client
 and remains in effect until that client is closed.
+
+## Integrated driver checks
+
+Ian (@idumych) contributed the patch workflow, package dependencies,
+GTT selection, failure-record synchronization and test portability in
+PRs #4 through #7. The 8 MiB GTT offset applies to `INTEL_GROUP_ALD`,
+including the N100. Other groups use their earlier fallback. This does
+not establish hardware support for other devices.
+
+From this directory run the following host test with Python 3 and C++17.
+
+```sh
+for mode in normal address undefined; do
+    set --
+    if [ "$mode" != normal ]; then set -- --sanitize "$mode"; fi
+    python3 Source/src/tests/add-ons/kernel/drivers/graphics/run_intel_render_client_host_test.py "$@" || exit 1
+done
+```
+
+The test uses production functions with simulated PCI and kernel services.
+The Python suite reports skips for missing base-tree data, private smoke
+fixtures, capture instructions or Pillow. Set `RENKU_PRIVATE_RCS_SMOKE_DIR`
+to a directory with the private smoke source and header when available.
 
 ## Standalone binding regression
 
@@ -117,7 +145,8 @@ the Haiku driver build and offline package checks. The large-batch replay
 used modeled resources and retirement. The standalone binding regression
 also passed in all three modes from this exported source.
 
-Physical V164 qualification stopped before boot. Earlier hardware results
+The first physical V164 run scored 12/14. Both checks rejected one
+partially closed RM005 window capture. Earlier hardware results
 remain specific to their own builds. V163 passed 14 RenkuMark checks,
 V162 completed the two-launch Quake II protocol at 640×480, and V154
 passed the selected 15 CTS cases and four diagnostics. These measurements
