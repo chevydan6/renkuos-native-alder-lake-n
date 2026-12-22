@@ -78,7 +78,7 @@ transport_patch="$series_dir/0069-anv-restore-private-render-transport.patch"
 [[ -f "$series_dir/0070-anv-capture-blorp-internal-shader-uploads.patch" ]]
 [[ -f "$series_dir/0071-renkuos-bounded-present-timing.patch" ]]
 series=("$series_dir"/[0-9][0-9][0-9][0-9]-*.patch)
-[[ ${#series[@]} -eq 59 ]]
+[[ ${#series[@]} -eq 60 ]]
 [[ ${series[47]} == "$series_dir/0072-renkuos-retrace-publication.patch" ]]
 [[ ${series[48]} == "$series_dir/0073-anv-trace-rejected-batch-count.patch" ]]
 [[ ${series[49]} == "$series_dir/0074-anv-linear-primary.patch" ]]
@@ -91,6 +91,7 @@ series=("$series_dir"/[0-9][0-9][0-9][0-9]-*.patch)
 [[ ${series[56]} == "$series_dir/0083-anv-dword-pairs.patch" ]]
 [[ ${series[57]} == "$series_dir/0084-wsi-bounded-frame-extents.patch" ]]
 [[ ${series[58]} == "$series_dir/0085-anv-frame-attachment-tiling.patch" ]]
+[[ ${series[59]} == "$series_dir/0086-anv-renkuos-skip-empty-draws.patch" ]]
 [[ -f "$transport_patch" && "$upload_only_patch" < "$transport_patch" ]]
 [[ $(basename "$overlay_patch") < 0054-anv-renkuos-emit-private-blorp-drawing-rectangle.patch ]]
 [[ $(basename "$capture_patch") < $(basename "$tar_error_patch") ]]
