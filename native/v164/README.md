@@ -26,6 +26,24 @@ cd ../renku-v164
 sha256sum -c "$overlay/SHA256SUMS"
 ```
 
+Copy the overlay only onto that pinned revision. Its files are whole
+copies, so copying them onto a newer RenkuOS tree silently reverts
+every later change in those files (on later RenkuOS revisions this
+includes firmware requirements in the system package and changes in
+`intel_gart.cpp` and `intel_extreme.cpp`). For a newer tree, write
+the overlay as a patch against the pinned base and merge it:
+
+```sh
+bash native/v164/make-patch.sh ../renku-v164 ../v164.patch   # a clean checkout at the pinned revision
+cd /path/to/newer/RenkuOS/Source
+git fetch https://github.com/chevydan6/Source.git d1c95db0420a50a429fef33d899baae22e6b0ce3
+git apply -3 --index ../v164.patch
+```
+
+The fetch gives git the base blobs it needs for the three-way merge.
+Resolve any conflicts it reports. Against RenkuOS nightly build00127
+(`1c67d1c1fa4b`), 584 files merge cleanly and 9 conflict.
+
 The overlay contains 593 added or modified graphics, packaging and test
 files from source revision `5d2cddbbd32aaf36184569e9bfc2497a256ad8e4`.
 It omits unrelated media server changes and local operations material.
