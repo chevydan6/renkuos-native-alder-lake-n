@@ -48,15 +48,19 @@ administrator enables it in
 
 ```
 enabled true
-public_enabled true
 ```
 
-- `enabled true` alone admits only the private query
-  (`RENKUOS_PRIVATE_RCS=1` in ANV, effective UID 0).
-- `public_enabled true` also lets the ordinary device query admit
-  any client. RenkuOS runs every application as UID 0, so the
-  command validation in `intel_memory_owner` is the only check on
-  what a client submits.
+- `enabled true` admits the private query. ANV uses it when the
+  application runs with `RENKUOS_PRIVATE_RCS=1` and effective UID 0
+  (every RenkuOS application runs as UID 0). Swapchains also need
+  `RENKUOS_EXPERIMENTAL_WSI=1`.
+- `public_enabled true` makes the ordinary device query admit any
+  client to queue submission. With patch 0069, ANV no longer creates a
+  physical device from that public capability set, so Vulkan
+  applications need the private query above.
+- RenkuOS has no per-user isolation, so the command validation in
+  `intel_memory_owner` is the only check on what an admitted client
+  submits.
 
 The file is read on every device query; admission lasts until the
 client closes the device.
