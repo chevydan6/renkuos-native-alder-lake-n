@@ -220,7 +220,7 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 			driver,
 			r"request\.command_size,\s*request\.scratch_buffer_handle,\s*"
 			r"request\.scratch_offset,\s*&request\.sequence,\s*"
-			r"&request\.failure_stage,\s*&client\.lastQueueFailureInfo\)",
+			r"&request\.failure_stage,\s*&failure\)",
 		)
 		self.assertRegex(
 			driver,
