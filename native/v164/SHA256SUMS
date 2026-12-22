@@ -47,7 +47,7 @@ a0a8c5cac6032fce66b9a59b3712708f25884c79552e7a6e0f4317d4496cdd4d  3rdparty/mesa/
 5ce1a49d96bae9e53b6c5dc387271c631216217a37e98d8a765c25663b69fdf9  3rdparty/mesa/patches/mesa-26.3.0/0069-anv-restore-private-render-transport.patch
 60c10301dd785249d133f86c8f88813d6390307c705994ebc0e800d02f56c97a  3rdparty/mesa/patches/mesa-26.3.0/0070-anv-capture-blorp-internal-shader-uploads.patch
 48af268da8ed36453b84ba5d6d885bc3a5cd1ab402e4ae8bb4e1a3200003ed7b  3rdparty/mesa/patches/mesa-26.3.0/0071-renkuos-bounded-present-timing.patch
-31ae14424cd900c57df25d3e52c2862de178b32b84c1ef14912b73fb435e3163  3rdparty/mesa/patches/mesa-26.3.0/0072-renkuos-retrace-publication.patch
+96bc7e25378feaf6975a007360fd0b487ea257ddc28e25ee97356808c4442293  3rdparty/mesa/patches/mesa-26.3.0/0072-renkuos-retrace-publication.patch
 0159bd9d90087e191b43375d1d63e8a98a07f415be49f2f441e0aac65e075259  3rdparty/mesa/patches/mesa-26.3.0/0073-anv-trace-rejected-batch-count.patch
 9cdef99103371ab8cfc12a1c91676e1b8fb404a9e4ffaa515a01d96a552d900d  3rdparty/mesa/patches/mesa-26.3.0/0074-anv-linear-primary.patch
 268e93d6bc252e2b6404bad7690b1b3df14ebc3442600d8c515d54a686c8cb7b  3rdparty/mesa/patches/mesa-26.3.0/0075-anv-transfer-trace.patch
