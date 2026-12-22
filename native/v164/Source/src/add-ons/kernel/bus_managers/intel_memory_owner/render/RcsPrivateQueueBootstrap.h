@@ -42,14 +42,20 @@ public:
 	};
 
 	// The cold worker resets and publishes the trusted context before polling.
-	// Leave the client its 20 ms CSB wait plus 10 ms for the remaining work.
+	// Reserve 100 ms for the first client submission: enough for its extended
+	// CSB wait (RcsOwnerTransaction::ClientCsbBudget needs 70 ms) plus the
+	// final checks. The bootstrap keeps at least 50 ms, as before.
 	// Both phases run under the same absolute owner/forcewake deadline.
+	static const uint64_t kClientReserve = 100000;
+	static const uint64_t kMinimumBootstrap = 50000;
+
 	static bool
 	ColdDeadline(uint64_t now, uint64_t deadline, uint64_t& bootstrapDeadline)
 	{
-		if (deadline <= now || deadline - now < 80000)
+		if (deadline <= now
+			|| deadline - now < kClientReserve + kMinimumBootstrap)
 			return false;
-		bootstrapDeadline = deadline - 30000;
+		bootstrapDeadline = deadline - kClientReserve;
 		return true;
 	}
 

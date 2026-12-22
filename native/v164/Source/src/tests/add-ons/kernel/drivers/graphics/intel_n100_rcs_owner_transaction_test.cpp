@@ -464,8 +464,9 @@ TestClientCompletionWindow()
 	assert(draw);
 	const bool upload = Tx::ExtendedCsbWait(false, false, false, true);
 	assert(upload);
-	assert(!Tx::ExtendedCsbWait(true, false, true, false));
-	assert(!Tx::ExtendedCsbWait(true, false, false, true));
+	assert(Tx::ExtendedCsbWait(true, false, true, false));
+	assert(Tx::ExtendedCsbWait(true, false, false, true));
+	assert(!Tx::ExtendedCsbWait(true, true, true, false));
 	assert(!Tx::ExtendedCsbWait(false, true, true, false));
 	assert(!Tx::ExtendedCsbWait(false, false, false, false));
 	uint64_t cutoff;
@@ -473,10 +474,13 @@ TestClientCompletionWindow()
 	assert(Tx::ClientCsbBudget(true, 30001, 100000, cutoff) == 20000 && cutoff == UINT64_MAX);
 	assert(Tx::ClientCsbBudget(true, UINT64_MAX, 0, cutoff) == 20000 && cutoff == UINT64_MAX);
 	assert(Tx::ClientCsbBudget(true, 30000, 100000, cutoff) == 40000 && cutoff == 70000);
+	// The private queue's 250 ms owner window leaves a frame up to 220 ms.
+	assert(Tx::ClientCsbBudget(true, 0, 250000, cutoff) == 220000 && cutoff == 220000);
+	assert(Tx::ClientCsbBudget(true, 0, 400000, cutoff) == 250000 && cutoff == 370000);
 	for (unsigned scenario = 0; scenario < 6; ++scenario) {
 		Fixture f(NoFailure);
 		static uint64_t delay;
-		delay = scenario == 4 ? 41000 : 21000;
+		delay = scenario == 4 ? 71000 : 21000;
 		const bool extended = scenario == 5 ? upload : scenario != 0 && draw;
 		f.request.csbBudgetUs = Tx::ClientCsbBudget(extended,
 			f.fake.clock, f.fake.clock + 100000, cutoff);

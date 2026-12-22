@@ -882,6 +882,10 @@ struct NativeRenderQueueWork {
 static IntelN100PciPower::Result NativeRenderCapturePci(
 	IntelN100PciSnapshot& snapshot);
 static bool NativeBufferObjectsRcsResetRecovery();
+// Owner window for one private submission, from admission through forcewake,
+// publication, the CSB wait and retirement. 250 ms is the CSB reader's own
+// limit; a hang holds sBufferLock no longer than this.
+static const uint64 kNativeRenderQueueBudget = 250000;
 static NativeRenderQueueWork* sNativeRenderQueueWork;
 static uint64 sNativeRenderQueueDeadline;
 static bool NativeRenderQueueWorkThunk(void* hardware, uint64_t deadline)
@@ -907,6 +911,7 @@ static status_t NativeRenderExecutePrivateQueue(
 	if (gKernelShutdown || sNativeRenderPoolPreparing || (!cold && !ready)
 		|| sRenderOperationSerial == UINT64_MAX
 		|| !NativeRenderOwnerLocked() || sObservationBlocked
+		|| sRenderOwnership.Faulted()
 		|| sObservationPhase != ObservationIdle
 		|| (sGroupAttempted && !sNativeGroupReusable)
 		|| work.coldBootstrap != cold) {
@@ -965,17 +970,30 @@ static status_t NativeRenderExecutePrivateQueue(
 			if (!finished)
 				Finish(false);
 		}
-		bool Finish(bool retired) {
+		// contained: the work failed, but the queue retained everything the
+		// GPU may still use and the forcewake group released its requests.
+		// The RCS is then faulted, not lost: admission stays closed until the
+		// administrative quiesce/resume reset recovers it.
+		bool Finish(bool retired, bool contained = false) {
 			mutex_lock(&sLock);
 			retired = retired && NativeRenderOwnerLocked(true);
-			retired = sRenderOwnership.Finish(sRenderDisplayLease,
-				sRenderHandoff, operation, retired) && retired;
-			sNativeGroupReusable = retired;
+			contained = !retired && contained && NativeRenderOwnerLocked(true)
+				&& sRenderOwnership.Fault(sRenderDisplayLease, sRenderHandoff,
+					operation);
+			if (!contained) {
+				retired = sRenderOwnership.Finish(sRenderDisplayLease,
+					sRenderHandoff, operation, retired) && retired;
+			}
+			sNativeGroupReusable = retired || contained;
 			sNativeLastStatus = retired ? B_OK : B_IO_ERROR;
 			sNativeRenderActive = false;
 			sNativeExecutionActive = false;
-			sNativeLifecycle.Finish(retired);
-			if (retired) {
+			sNativeLifecycle.Finish(retired, contained);
+			if (contained) {
+				dprintf("native RCS private queue faulted; quiesce and resume"
+					" to reset\n");
+			}
+			if (retired || contained) {
 				sObservationPhase = ObservationIdle;
 				sObservationLease = 0;
 			} else {
@@ -1024,7 +1042,8 @@ static status_t NativeRenderExecutePrivateQueue(
 	sNativeRenderQueueDeadline = deadline;
 	work.trace.phase = INTEL_RENDER_TX_GROUP;
 	work.trace.groupError = sGroup.Run(group, original.identity,
-		uint8(original.classRevision), mediaFuse, NativeRenderQueueWorkThunk);
+		uint8(original.classRevision), mediaFuse, NativeRenderQueueWorkThunk,
+		kNativeRenderQueueBudget, true);
 	const IntelN100ForcewakeGroup::Report& report = sGroup.LastReport();
 	work.trace.groupStage = report.stage;
 	work.trace.domain = report.domain;
@@ -1043,7 +1062,15 @@ static status_t NativeRenderExecutePrivateQueue(
 	}
 	if (retired)
 		work.trace.phase = INTEL_RENDER_TX_FINAL_OWNERSHIP;
-	return scope.Finish(retired) ? B_OK : B_IO_ERROR;
+	// A failed transaction keeps its root, bindings and ledger state, so the
+	// failure stays recoverable if the group still released forcewake and
+	// owner, power and DMA state are intact.
+	const bool contained = !retired
+		&& (work.trace.groupError == IntelN100ForcewakeGroup::WorkFailed
+			|| work.trace.groupError == IntelN100ForcewakeGroup::WorkTimeout)
+		&& report.stage == IntelN100ForcewakeGroup::Complete
+		&& NativeOwnerPower(groupContext) && NativeDmaStillDirect();
+	return scope.Finish(retired, contained) ? B_OK : B_IO_ERROR;
 }
 
 static bool NativeRenderPrivateQueueBootstrapState(bool& cold,
@@ -1126,6 +1153,7 @@ static bool NativeRenderPreparePrivateQueueBacking()
 		&& sNativeLifecycle.Current() == NativeGpu::RequestLifecycle::Ready
 		&& !sObservationBlocked && sObservationPhase == ObservationIdle
 		&& (!sGroupAttempted || sNativeGroupReusable)
+		&& !sRenderOwnership.Faulted()
 		&& NativeRenderOwnerLocked() && NativeDmaStillDirect();
 	if (ready) {
 		mutex_unlock(&sLock);
@@ -1352,10 +1380,13 @@ static status_t RunNativeRenderOwned(native_gpu_render_command* command,
  // A standalone diagnostic expects an idle context. The private retire
  // context belongs to the queue until another queue request or a reset.
  const auto lifecycle = sNativeLifecycle.Current();
+ // A faulted private queue waits for the reset; refusing here keeps a
+ // diagnostic's failed ownership admission from turning the fault into a loss.
  if ((lifecycle == NativeGpu::RequestLifecycle::Cold
    || lifecycle == NativeGpu::RequestLifecycle::Ready)
-  && !NativeGpu::RcsQueueBank::AllowsStandaloneRequest(sQueueRcsActiveBank,
-   mode == NATIVE_GPU_RENDER_PROBE)) {
+  && (!NativeGpu::RcsQueueBank::AllowsStandaloneRequest(sQueueRcsActiveBank,
+    mode == NATIVE_GPU_RENDER_PROBE)
+   || (sRenderOwnership.Faulted() && mode != NATIVE_GPU_RENDER_PROBE))) {
   mutex_unlock(&sLock);
   output.status = B_BUSY;
   return output.status;
@@ -1749,14 +1780,22 @@ static bool NativeRenderResumeWork(void* data,uint64_t deadline)
 static bool NativeRenderResumeHardware()
 {
  mutex_lock(&sLock);
- if(!sNativeRenderInitialized){mutex_unlock(&sLock);return true;}
+ // A fault during the first (cold) submission still needs the reset.
+ if(!sNativeRenderInitialized && !sRenderOwnership.Faulted()){
+  mutex_unlock(&sLock);return true;
+ }
  bool allowed=sNativeTransitionBusy && sNativeLifecycle.Current()==NativeGpu::RequestLifecycle::Suspended
   && !gKernelShutdown && !sObservationBlocked && sObservationPhase==ObservationIdle
   && (!sGroupAttempted || sNativeGroupReusable) && NativeRenderOwnerLocked()
   && sRenderOperationSerial!=UINT64_MAX;
  if(!allowed){mutex_unlock(&sLock);return false;}
  uint64_t operation=++sRenderOperationSerial;
- if(sRenderOwnership.Begin(sRenderDisplayLease,sRenderHandoff,operation)!=NativeGpu::RcsOwnership::Accepted){
+ // A contained private-queue fault keeps the backing hold; only this reset
+ // may take it over, and its retired Finish below clears the fault.
+ if((sRenderOwnership.Faulted()
+   ?sRenderOwnership.BeginRecovery(sRenderDisplayLease,sRenderHandoff,operation)
+   :sRenderOwnership.Begin(sRenderDisplayLease,sRenderHandoff,operation))
+  !=NativeGpu::RcsOwnership::Accepted){
   mutex_unlock(&sLock);return false;
  }
  sRenderActiveOperation=operation;
@@ -1830,6 +1869,7 @@ static bool NativeRenderColdOwnerLocked(bool requirePool)
    == NativeGpu::RcsEngine::Empty
 	  && sRenderCursor == 0
 	  && sQueueRcsActiveBank == NativeGpu::RcsQueueBank::kNone
+	  && !sRenderOwnership.Faulted()
 	  && NativeRenderNextBootstrapLocked() != 0
   && !sObservationBlocked && sObservationPhase == ObservationIdle
 	  && !sNativeExecutionActive && !sNativeTransitionBusy
