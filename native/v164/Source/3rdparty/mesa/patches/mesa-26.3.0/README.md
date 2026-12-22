@@ -4,6 +4,12 @@ This patch targets the Mesa 26.3.0 source archive pinned for the RenkuOS
 ANV work (SHA-256
 `91d729aa68bb89e4ec857841300bbe922bcb3e52b1f97566ca83930d3b28343a`).
 
+The series in this directory is 0001-0032, 0053, 0054, 0056-0060, 0064-0077
+and 0080-0085. No files 0033-0052, 0055, 0061-0063, 0078 or 0079 exist.
+Sections below that describe those numbers are history. Their changes were
+folded into later patches (the private RCS path into 0069, for example) or
+dropped. Read the patch files, not this README, for what the series applies.
+
 Patch `0053` restores the RenkuOS WSI source overlay that was present in the
 retained V80 native build source but missing from the pristine Mesa archive
 and earlier numbered patch series. It adds the presenter/readback sources and
