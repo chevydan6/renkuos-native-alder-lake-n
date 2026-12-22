@@ -1,0 +1,24 @@
+name renku_n100_setup
+version 164.0-1
+architecture x86_64
+summary "Install or restore the V164 Intel N100 graphics stack on an offline volume"
+description "Experimental RenkuOS x86_64 offline installer. Open N100 Setup in apps/N100-V164. Installing this utility alone does not change any driver."
+vendor "Native Alder Lake-N graphics project"
+packager "Native Alder Lake-N graphics project"
+copyrights {
+ "RenkuOS contributors"
+ "Mesa contributors"
+ "The Khronos Group and Vulkan-Loader contributors"
+}
+licenses {
+ MIT
+ "Apache v2"
+}
+provides {
+ renku_n100_setup = 164.0
+}
+requires {
+ haiku
+ bash
+ coreutils
+}
