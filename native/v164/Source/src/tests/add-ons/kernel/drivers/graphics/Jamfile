@@ -274,3 +274,8 @@ SEARCH on [ FGristFiles IntelN100Gen12VertexFormat.h ] =
 
 SEARCH on [ FGristFiles IntelVtdObservation.h ] =
 	[ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers intel_memory_owner ] ;
+
+# Accelerant headers only for the tests below.
+UseHeaders [ FDirName $(HAIKU_TOP) src add-ons accelerants intel_extreme ] ;
+
+SimpleTest intel_extreme_ddi_policy_test : intel_extreme_ddi_policy_test.cpp ;
