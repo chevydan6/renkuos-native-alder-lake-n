@@ -54,7 +54,7 @@ a0a8c5cac6032fce66b9a59b3712708f25884c79552e7a6e0f4317d4496cdd4d  3rdparty/mesa/
 7d603d59c7597ea74772768c4a94d695af6931cee03bfc228d531ad386366a1d  3rdparty/mesa/patches/mesa-26.3.0/0076-anv-frame-state.patch
 82eddf35a6eec19756bbf380d8bcce9f5b91925a7260a6c4979bd98002e8eb29  3rdparty/mesa/patches/mesa-26.3.0/0077-anv-mesh-state.patch
 852a908386206969a9a861f229ceb0f73fed094b84626726dcb714d9b2a22b66  3rdparty/mesa/patches/mesa-26.3.0/0080-anv-submission-diagnostics.patch
-2607329f6e1944f1d6c9b761d345e7314b50d0fbfeb370a9360767d60fa29bd4  3rdparty/mesa/patches/mesa-26.3.0/0081-anv-bounded-primary.patch
+9268424e1bbf73504650714f1379e8f8bdd9e0f151e8f217f425e799447712b3  3rdparty/mesa/patches/mesa-26.3.0/0081-anv-bounded-primary.patch
 fc6adfefc44fae9731775c1152916f8509466d35b155b237bb7547e021054076  3rdparty/mesa/patches/mesa-26.3.0/0082-anv-vertex-constant-select.patch
 3ad1d8ef4e41e20c602448efa6f8864028c54fb6d291987da4258f84a9d7ec6b  3rdparty/mesa/patches/mesa-26.3.0/0083-anv-dword-pairs.patch
 08349a8cbc50e0a13aa38cfd4468d77b501585e0b52e980de997d4c0ad9a01ed  3rdparty/mesa/patches/mesa-26.3.0/0084-wsi-bounded-frame-extents.patch
