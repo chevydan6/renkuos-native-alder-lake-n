@@ -11,6 +11,14 @@ set -euo pipefail
 library=$(realpath "$1")
 root=$(cd "$(dirname "$0")/../.." && pwd)
 [[ -f "$library" ]] || { echo "Missing ANV library: $library" >&2; exit 1; }
+series="$root/3rdparty/mesa/patches/mesa-26.3.0"
+
+# The debug and trace patches (0064, 0065, 0067, 0068, 0070, 0073, 0075-0077
+# and 0080) may be left out of a shipping series. Their markers are required
+# only while the patch file is in the series directory.
+in_series() {
+	compgen -G "$series/$1-*.patch" > /dev/null
+}
 
 if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0032_BIND_RETRY' "$library"; then
 	echo "ANV library lacks the Mesa 0032 failed-bind cleanup marker: $library" >&2
@@ -18,13 +26,13 @@ if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0032_BIND_RETRY' "$library"; then
 	exit 1
 fi
 
-if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0064_SHADER_UPLOAD' "$library"; then
+if in_series 0064 && ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0064_SHADER_UPLOAD' "$library"; then
 	echo "ANV library lacks the Mesa 0064 opt-in shader upload capture marker: $library" >&2
 	echo "Rebuild libvulkan_intel.so from the current RenkuOS Mesa patch series." >&2
 	exit 1
 fi
 
-if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0065_MDA_WRITE_ERRORS' "$library"; then
+if in_series 0065 && ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0065_MDA_WRITE_ERRORS' "$library"; then
 	echo "ANV library lacks the Mesa 0065 MDA writer error propagation marker: $library" >&2
 	echo "Rebuild libvulkan_intel.so from the current RenkuOS Mesa patch series." >&2
 	exit 1
@@ -36,13 +44,13 @@ if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0066_PRIVATE_RCS_GATE' "$library"; th
 	exit 1
 fi
 
-if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0067_EXPLICIT_MDA_DIR' "$library"; then
+if in_series 0067 && ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0067_EXPLICIT_MDA_DIR' "$library"; then
 	echo "ANV library lacks the Mesa 0067 explicit MDA output directory marker: $library" >&2
 	echo "Rebuild libvulkan_intel.so from the current RenkuOS Mesa patch series." >&2
 	exit 1
 fi
 
-if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0068_UPLOAD_ONLY_CAPTURE' "$library"; then
+if in_series 0068 && ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0068_UPLOAD_ONLY_CAPTURE' "$library"; then
 	echo "ANV library lacks the Mesa 0068 bounded upload-only capture marker: $library" >&2
 	echo "Rebuild libvulkan_intel.so from the current RenkuOS Mesa patch series." >&2
 	exit 1
@@ -54,7 +62,7 @@ if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0069_PRIVATE_TRANSPORT' "$library" ||
 	exit 1
 fi
 
-if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0070_INTERNAL_FS_UPLOAD' "$library"; then
+if in_series 0070 && ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0070_INTERNAL_FS_UPLOAD' "$library"; then
 	echo "ANV library lacks the Mesa 0070 internal fragment capture" >&2
 	exit 1
 fi
@@ -69,7 +77,7 @@ if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0072_RETRACE_PUBLICATION' "$library";
 	exit 1
 fi
 
-if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0073_BATCH_COUNT' "$library"; then
+if in_series 0073 && ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0073_BATCH_COUNT' "$library"; then
 	echo "ANV library lacks the Mesa 0073 batch count marker" >&2
 	exit 1
 fi
@@ -79,22 +87,22 @@ if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0074_LINEAR_PRIMARY' "$library"; then
 	exit 1
 fi
 
-if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0075_TRANSFER_TRACE' "$library"; then
+if in_series 0075 && ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0075_TRANSFER_TRACE' "$library"; then
 	echo "ANV library lacks the Mesa 0075 transfer trace marker" >&2
 	exit 1
 fi
 
-if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0076_FRAME_STATE' "$library"; then
+if in_series 0076 && ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0076_FRAME_STATE' "$library"; then
 	echo "ANV library lacks the Mesa 0076 frame state marker" >&2
 	exit 1
 fi
 
-if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0077_MESH_STATE' "$library"; then
+if in_series 0077 && ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0077_MESH_STATE' "$library"; then
 	echo "ANV library lacks the Mesa 0077 mesh state marker" >&2
 	exit 1
 fi
 
-if ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0080_SUBMISSION_DIAGNOSTICS' "$library"; then
+if in_series 0080 && ! LC_ALL=C grep -aFq 'RENKUOS_ANV_PATCH_0080_SUBMISSION_DIAGNOSTICS' "$library"; then
 	echo "ANV library lacks the Mesa 0080 submission diagnostics marker" >&2
 	exit 1
 fi

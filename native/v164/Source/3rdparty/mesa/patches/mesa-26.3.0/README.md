@@ -21,7 +21,11 @@ incompatible tree. Re-extract the pinned archive if a patch fails partway
 through.
 
 Before package staging, `build/scripts/check_mesa_anv_patch_level` requires
-the 0032 and 0064 through 0076 binary markers and emits deterministic
+the binary markers of 0032, 0064-0077 and 0080-0085. The markers of the debug
+and trace patches (0064, 0065, 0067, 0068, 0070, 0073, 0075-0077 and 0080)
+are required only while that patch file is in this directory. Later patches
+use them as context, so they can't be removed yet without regenerating the
+patches that follow. The check emits deterministic
 metadata containing every numbered patch payload hash and the required marker
 hashes. The package script checks the staged DSO and extracts the final package
 to verify its DSO is identical to the validated build input; it writes a
