@@ -57,7 +57,7 @@ a0a8c5cac6032fce66b9a59b3712708f25884c79552e7a6e0f4317d4496cdd4d  3rdparty/mesa/
 2607329f6e1944f1d6c9b761d345e7314b50d0fbfeb370a9360767d60fa29bd4  3rdparty/mesa/patches/mesa-26.3.0/0081-anv-bounded-primary.patch
 fc6adfefc44fae9731775c1152916f8509466d35b155b237bb7547e021054076  3rdparty/mesa/patches/mesa-26.3.0/0082-anv-vertex-constant-select.patch
 3ad1d8ef4e41e20c602448efa6f8864028c54fb6d291987da4258f84a9d7ec6b  3rdparty/mesa/patches/mesa-26.3.0/0083-anv-dword-pairs.patch
-8622b26bcdcaa826cda76f5ae801ac85c61da87f32f90b9aa7ff21a2dbebd2a5  3rdparty/mesa/patches/mesa-26.3.0/0084-wsi-bounded-frame-extents.patch
+08349a8cbc50e0a13aa38cfd4468d77b501585e0b52e980de997d4c0ad9a01ed  3rdparty/mesa/patches/mesa-26.3.0/0084-wsi-bounded-frame-extents.patch
 dbd670fa8077f0da8a01c1cefeca6107cf68f3e6e0b6a43550aaef0389ca289e  3rdparty/mesa/patches/mesa-26.3.0/0085-anv-frame-attachment-tiling.patch
 ed0f32ed216fd5364aadce3228650c884a5150cc2f67432e9abda418f05c49e8  3rdparty/mesa/patches/mesa-26.3.0/README.md
 d37494b9d513f4702a718214bbc6d54efeeeff943750ea4cc019d5b731afbfd5  3rdparty/mesa/tests/batch-count/probe.c
@@ -512,7 +512,7 @@ dc7b34f4e83d5bb6b66a2e89a63b17a1770e84c751dafaec151c3c82ad49a00f  src/tests/add-
 84f6d29e2de1ece5a7746c3ab4269d76ccd5316eb42ba1f5c85b7a33fa99c729  src/tests/add-ons/kernel/drivers/graphics/k-frame/view_test.cpp
 1927c0b65bfe17aa8e1a133300e10dad112de67a1f7987a3472e920353a0b911  src/tests/add-ons/kernel/drivers/graphics/k-frame/vm_compile.cpp
 30efc7058101f55a5071730535458640b6e90202c3eaf577ad7ee33d5e1167bd  src/tests/add-ons/kernel/drivers/graphics/k-frame/vm_test.cpp
-98b451ca9f25dbc3a1ac9025de2f4f1d21be468ad8b34e308601341f88322176  src/tests/add-ons/kernel/drivers/graphics/k-frame/wsi_extent_test.cpp
+794685da73f05b9701fc6c8e08202941a6942479c40e6741afb170881eca3aa2  src/tests/add-ons/kernel/drivers/graphics/k-frame/wsi_extent_test.cpp
 d69439483cbfe4575029d997f89e17a790f8a364a4cd0e7f2c327939f77414f5  src/tests/add-ons/kernel/drivers/graphics/n100_game_lifecycle.md
 c9c8b621fa3f53f09df895311c1284d635305324b4ae416b57721be3678ca2de  src/tests/add-ons/kernel/drivers/graphics/n100_game_lifecycle.sh
 a41fc3ecd215414cca3b067b02328c688f7d01abf05f4ae2c6ffdf10270216cc  src/tests/add-ons/kernel/drivers/graphics/n100_lifecycle_transition.cpp

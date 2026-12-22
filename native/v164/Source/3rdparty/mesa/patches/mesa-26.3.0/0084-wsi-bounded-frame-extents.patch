@@ -1,11 +1,18 @@
 --- a/src/vulkan/wsi/renku_resize_policy.h
 +++ b/src/vulkan/wsi/renku_resize_policy.h
-@@ -5,10 +5,12 @@
+@@ -3,12 +3,41 @@
+ 
+ #include <stdint.h>
  
 -/* Match GFX120 Y64K RGBA8 tile dimensions. The provisional WSI profile
 - * exposes only 128- and 256-pixel axes while the owner path is qualified.
 - * Scaling at the presenter covers view dimensions between tile boundaries.
 - */
++/* The private owner's frame workspace is at most 1920x1080 per image
++ * (IntelN100Gen12FrameExtent::MaxWidth/MaxHeight in the kernel). */
++#define RENKU_MAX_WIDTH 1920u
++#define RENKU_MAX_HEIGHT 1080u
++
 +/* Keep the initial small-view scaling policy. Larger native windows
 + * use their drawable dimensions up to the private owner's storage bounds.
 + * A landscape view can have a height below 256, so choose both axes
@@ -13,24 +20,95 @@
  static inline uint32_t
 -renku_render_axis(uint32_t view_axis)
 +renku_render_axis(uint32_t view_axis, uint32_t limit, int small_view)
- {
--   return view_axis < 256u ? 128u : 256u;
++{
 +   if (small_view)
 +      return view_axis < 256u ? 128u : 256u;
 +   return view_axis < 128u ? 128u : view_axis > limit ? limit : view_axis;
++}
++
++/* A view larger than the owner's bounds is scaled down as a whole, so the
++ * presenter's stretch back to the view keeps the aspect ratio. Clamping each
++ * axis on its own would turn 2560x1600 into 1920x1080 and squash it. */
++static inline void
++renku_render_extent(uint32_t view_width, uint32_t view_height,
++                    uint32_t *width, uint32_t *height)
+ {
+-   return view_axis < 256u ? 128u : 256u;
++   const int small_view = view_width <= 256u && view_height <= 256u;
++   uint32_t w = view_width, h = view_height;
++   if (!small_view && (w > RENKU_MAX_WIDTH || h > RENKU_MAX_HEIGHT)) {
++      if ((uint64_t)w * RENKU_MAX_HEIGHT > (uint64_t)h * RENKU_MAX_WIDTH) {
++         h = (uint32_t)((uint64_t)h * RENKU_MAX_WIDTH / w);
++         w = RENKU_MAX_WIDTH;
++      } else {
++         w = (uint32_t)((uint64_t)w * RENKU_MAX_HEIGHT / h);
++         h = RENKU_MAX_HEIGHT;
++      }
++   }
++   *width = renku_render_axis(w, RENKU_MAX_WIDTH, small_view);
++   *height = renku_render_axis(h, RENKU_MAX_HEIGHT, small_view);
  }
 --- a/src/vulkan/wsi/wsi_common_renkuos.c
 +++ b/src/vulkan/wsi/wsi_common_renkuos.c
-@@ -313,3 +313,7 @@
+@@ -312,7 +312,8 @@ renku_surface_changed(void *data, enum renku_present_result event,
+          surface->generation++;
+          surface->view_width = width;
           surface->view_height = height;
 -         surface->extent = (VkExtent2D) { renku_render_axis(width), renku_render_axis(height) };
-+         const bool small_view = width <= 256 && height <= 256;
-+         surface->extent = (VkExtent2D) {
-+            renku_render_axis(width, 1920u, small_view),
-+            renku_render_axis(height, 1080u, small_view),
-+         };
++         renku_render_extent(width, height, &surface->extent.width,
++                             &surface->extent.height);
        }
-@@ -911,2 +915,3 @@
+       pthread_cond_broadcast(&surface->changed);
+    }
+@@ -927,6 +928,7 @@ renku_destroy_swapchain(struct wsi_swapchain *base,
+    }
+ 
     if (chain->log) {
 +      fprintf(stderr, "RENKUOS_ANV_PATCH_0084_BOUNDED_FRAME_EXTENTS\n");
        fprintf(stderr, "RENKUOS_ANV_PATCH_0071_PRESENT_TIMING\n");
+       for (uint32_t i = 0; i < chain->log->count; ++i) {
+          const struct renku_present_timing *r = &chain->log->rows[i];
+@@ -1013,9 +1015,16 @@ renku_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device,
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   if (info->imageExtent.width != extent.width ||
+-       info->imageExtent.height != extent.height)
+-      return VK_ERROR_OUT_OF_DATE_KHR;
++   /* vkCreateSwapchainKHR cannot return OUT_OF_DATE. If the view resized
++    * after the app read the capabilities, build the chain at the requested
++    * extent and let its first acquire or present report OUT_OF_DATE.
++    */
++   const bool stale = info->imageExtent.width != extent.width ||
++                      info->imageExtent.height != extent.height;
++   if (!info->imageExtent.width || !info->imageExtent.height ||
++       info->imageExtent.width > RENKU_MAX_WIDTH ||
++       info->imageExtent.height > RENKU_MAX_HEIGHT)
++      return VK_ERROR_INITIALIZATION_FAILED;
+ 
+    if (!surface->fifo_paced || info->presentMode != VK_PRESENT_MODE_FIFO_KHR ||
+        info->minImageCount < 2 || info->minImageCount > RENKU_MAX_IMAGES ||
+@@ -1052,7 +1061,8 @@ renku_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device,
+    chain->generation = generation;
+    chain->view_width = view_width;
+    chain->view_height = view_height;
+-   chain->extent = extent;
++   chain->extent = info->imageExtent;
++   chain->status = stale ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS;
+    chain->base.destroy = renku_destroy_swapchain;
+    chain->base.get_wsi_image = renku_get_image;
+    chain->base.acquire_next_image = renku_acquire;
+@@ -1074,10 +1084,11 @@ renku_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device,
+          goto fail_images;
+    }
+ 
++   /* A resize during creation leaves chain->generation stale, so the
++    * first acquire reports OUT_OF_DATE. Only a lost surface fails here.
++    */
+    pthread_mutex_lock(&surface->lock);
+    result = surface->status;
+-   if (result == VK_SUCCESS && surface->generation != generation)
+-      result = VK_ERROR_OUT_OF_DATE_KHR;
+    if (result == VK_SUCCESS)
+       surface->refs++;
+    pthread_mutex_unlock(&surface->lock);
