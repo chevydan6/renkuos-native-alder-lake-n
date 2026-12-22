@@ -65,28 +65,31 @@ no game assets, operational logs, private boot images or prebuilt driver binarie
 
 ## Enable GPU command submission
 
-The render device refuses queue creation and submission until the
-administrator enables it in
-`/boot/system/settings/kernel/drivers/intel_extreme_private_rcs`:
+Queue admission is disabled by default. The administrator controls it
+through `/boot/system/settings/kernel/drivers/intel_extreme_private_rcs`.
 
 ```
 enabled true
 ```
 
-- `enabled true` admits the private query. ANV uses it when the
-  application runs with `RENKUOS_PRIVATE_RCS=1` and effective UID 0
-  (every RenkuOS application runs as UID 0). Swapchains also need
-  `RENKUOS_EXPERIMENTAL_WSI=1`.
-- `public_enabled true` makes the ordinary device query admit any
-  client to queue submission. With patch 0069, ANV no longer creates a
-  physical device from that public capability set, so Vulkan
-  applications need the private query above.
-- RenkuOS has no per-user isolation, so the command validation in
-  `intel_memory_owner` is the only check on what an admitted client
-  submits.
+- The private query requires `enabled true` and effective UID 0 for
+  the team that opened the render device. Set `RENKUOS_PRIVATE_RCS=1`
+  in the Vulkan application's environment so ANV selects this query.
+  Vulkan swapchains also require `RENKUOS_EXPERIMENTAL_WSI=1`.
+- The ordinary device query can advertise validated queue submission
+  when both `enabled true` and `public_enabled true` are set. It has
+  no effective UID requirement. ANV with patch 0069 creates a Vulkan
+  physical device only from the private capability set.
+- Both admission paths require Intel PCI device `8086:46d1`, graphics
+  generation 12, a buffer session with CPU buffer objects and VM bind,
+  and an initially empty engine mask. Admission enables the render
+  engine. The render device checks the calling team on each ioctl,
+  and queue and buffer operations use that open client's session.
+  The memory owner validates submitted commands.
 
-The file is read on every device query; admission lasts until the
-client closes the device.
+The driver reads the settings when evaluating an admission query.
+Successful admission is recorded on the open render-device client
+and remains in effect until that client is closed.
 
 ## Standalone binding regression
 
