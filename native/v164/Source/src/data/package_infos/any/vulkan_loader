@@ -21,5 +21,5 @@ provides {
 }
 
 requires {
-	lib:libroot
+	haiku >= r1~beta6
 }
