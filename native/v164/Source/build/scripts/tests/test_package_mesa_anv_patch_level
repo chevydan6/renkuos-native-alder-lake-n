@@ -248,19 +248,20 @@ assert "0065-anv-mda-propagate-tar-write-errors.patch" in names
 assert "0070-anv-capture-blorp-internal-shader-uploads.patch" in names
 assert "0071-renkuos-bounded-present-timing.patch" in names
 assert "0069-anv-restore-private-render-transport.patch" in names
-assert len(names) == len(note["patch_series"]) == 59
-assert note["patch_series"][-12]["name"] == "0072-renkuos-retrace-publication.patch"
-assert note["patch_series"][-11]["name"] == "0073-anv-trace-rejected-batch-count.patch"
-assert note["patch_series"][-10]["name"] == "0074-anv-linear-primary.patch"
-assert note["patch_series"][-9]["name"] == "0075-anv-transfer-trace.patch"
-assert note["patch_series"][-8]["name"] == "0076-anv-frame-state.patch"
-assert note["patch_series"][-7]["name"] == "0077-anv-mesh-state.patch"
-assert note["patch_series"][-6]["name"] == "0080-anv-submission-diagnostics.patch"
-assert note["patch_series"][-5]["name"] == "0081-anv-bounded-primary.patch"
-assert note["patch_series"][-4]["name"] == "0082-anv-vertex-constant-select.patch"
-assert note["patch_series"][-3]["name"] == "0083-anv-dword-pairs.patch"
-assert note["patch_series"][-2]["name"] == "0084-wsi-bounded-frame-extents.patch"
-assert note["patch_series"][-1]["name"] == "0085-anv-frame-attachment-tiling.patch"
+assert len(names) == len(note["patch_series"]) == 60
+assert note["patch_series"][-13]["name"] == "0072-renkuos-retrace-publication.patch"
+assert note["patch_series"][-12]["name"] == "0073-anv-trace-rejected-batch-count.patch"
+assert note["patch_series"][-11]["name"] == "0074-anv-linear-primary.patch"
+assert note["patch_series"][-10]["name"] == "0075-anv-transfer-trace.patch"
+assert note["patch_series"][-9]["name"] == "0076-anv-frame-state.patch"
+assert note["patch_series"][-8]["name"] == "0077-anv-mesh-state.patch"
+assert note["patch_series"][-7]["name"] == "0080-anv-submission-diagnostics.patch"
+assert note["patch_series"][-6]["name"] == "0081-anv-bounded-primary.patch"
+assert note["patch_series"][-5]["name"] == "0082-anv-vertex-constant-select.patch"
+assert note["patch_series"][-4]["name"] == "0083-anv-dword-pairs.patch"
+assert note["patch_series"][-3]["name"] == "0084-wsi-bounded-frame-extents.patch"
+assert note["patch_series"][-2]["name"] == "0085-anv-frame-attachment-tiling.patch"
+assert note["patch_series"][-1]["name"] == "0086-anv-renkuos-skip-empty-draws.patch"
 assert note["required_binary_markers"][-7]["value"] == "RENKUOS_ANV_PATCH_0077_MESH_STATE"
 assert note["required_binary_markers"][-6]["value"] == "RENKUOS_ANV_PATCH_0080_SUBMISSION_DIAGNOSTICS"
 assert note["required_binary_markers"][-5]["value"] == "RENKUOS_ANV_PATCH_0081_BOUNDED_PRIMARY"

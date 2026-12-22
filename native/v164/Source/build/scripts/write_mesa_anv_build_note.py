@@ -39,6 +39,26 @@ REQUIRED_MARKERS = (
     "RENKUOS_ANV_PATCH_0084_BOUNDED_FRAME_EXTENTS",
     "RENKUOS_ANV_PATCH_0085_FRAME_ATTACHMENT_TILING",
 )
+# Debug and trace patches that a shipping series may leave out. Their markers
+# are required only while the patch file is in PATCH_DIR.
+OPTIONAL_PATCHES = {
+    "RENKUOS_ANV_PATCH_0064_SHADER_UPLOAD": "0064-anv-renkuos-capture-uploaded-shader-code.patch",
+    "RENKUOS_ANV_PATCH_0065_MDA_WRITE_ERRORS": "0065-anv-mda-propagate-tar-write-errors.patch",
+    "RENKUOS_ANV_PATCH_0067_EXPLICIT_MDA_DIR": "0067-mda-fail-closed-explicit-output-dir.patch",
+    "RENKUOS_ANV_PATCH_0068_UPLOAD_ONLY_CAPTURE": "0068-anv-opt-in-raw-upload-only-capture.patch",
+    "RENKUOS_ANV_PATCH_0070_INTERNAL_FS_UPLOAD": "0070-anv-capture-blorp-internal-shader-uploads.patch",
+    "RENKUOS_ANV_PATCH_0073_BATCH_COUNT": "0073-anv-trace-rejected-batch-count.patch",
+    "RENKUOS_ANV_PATCH_0075_TRANSFER_TRACE": "0075-anv-transfer-trace.patch",
+    "RENKUOS_ANV_PATCH_0076_FRAME_STATE": "0076-anv-frame-state.patch",
+    "RENKUOS_ANV_PATCH_0077_MESH_STATE": "0077-anv-mesh-state.patch",
+    "RENKUOS_ANV_PATCH_0080_SUBMISSION_DIAGNOSTICS": "0080-anv-submission-diagnostics.patch",
+}
+
+
+def required_markers():
+    return tuple(marker for marker in REQUIRED_MARKERS
+                 if marker not in OPTIONAL_PATCHES
+                 or (PATCH_DIR / OPTIONAL_PATCHES[marker]).is_file())
 
 
 def sha256_file(path):
@@ -50,7 +70,8 @@ def sha256_file(path):
 
 
 def missing_markers(path):
-    wanted = {marker: marker.encode() for marker in REQUIRED_MARKERS}
+    markers = required_markers()
+    wanted = {marker: marker.encode() for marker in markers}
     found = set()
     suffix = b""
     overlap = max(len(marker) for marker in wanted.values()) - 1
@@ -59,7 +80,7 @@ def missing_markers(path):
             data = suffix + block
             found.update(marker for marker, encoded in wanted.items() if encoded in data)
             suffix = data[-overlap:] if overlap else b""
-    return [marker for marker in REQUIRED_MARKERS if marker not in found]
+    return [marker for marker in markers if marker not in found]
 
 
 def patch_records():
@@ -88,7 +109,8 @@ def patch_records():
         "0084-wsi-bounded-frame-extents.patch",
         "0085-anv-frame-attachment-tiling.patch",
     )
-    missing = [name for name in required if name not in by_name]
+    optional = set(OPTIONAL_PATCHES.values())
+    missing = [name for name in required if name not in by_name and name not in optional]
     if missing:
         raise ValueError("required Mesa ANV patches are missing: " + ", ".join(missing))
     records = [{"name": path.name, "sha256": sha256_file(path)} for path in patches]
@@ -268,7 +290,7 @@ def build_note(library, package=None, source_archive=None, package_tool="package
         "patch_series_sha256": patch_series_sha,
         "required_binary_markers": [
             {"value": marker, "sha256": hashlib.sha256(marker.encode()).hexdigest()}
-            for marker in REQUIRED_MARKERS
+            for marker in required_markers()
         ],
         "capture_runtime_default": "disabled; ANV_DEBUG=shader-dump is required; RENKUOS_ANV_UPLOAD_CAPTURE_ONLY=1 suppresses assembly dumps",
         "anv_library_sha256": library_sha,

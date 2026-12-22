@@ -48,7 +48,7 @@ patches=("$patch_dir"/[0-9][0-9][0-9][0-9]-*.patch)
 }
 
 for patch_file in "${patches[@]}"; do
-	if ! output=$(cd "$source_dir" && patch --batch --forward --fuzz=0 \
+	if ! output=$(cd "$source_dir" && patch --batch --forward --fuzz=0 --no-backup-if-mismatch \
 		--dry-run -p1 -i "$patch_file" 2>&1); then
 		printf '%s\n' "$output" >&2
 		echo "Patch is not applicable to the current Mesa source: $(basename "$patch_file")" >&2
@@ -60,7 +60,7 @@ for patch_file in "${patches[@]}"; do
 		echo "Patch is already present in the current Mesa source: $(basename "$patch_file")" >&2
 		exit 1
 	fi
-	if ! output=$(cd "$source_dir" && patch --batch --forward --fuzz=0 \
+	if ! output=$(cd "$source_dir" && patch --batch --forward --fuzz=0 --no-backup-if-mismatch \
 		-p1 -i "$patch_file" 2>&1); then
 		printf '%s\n' "$output" >&2
 		echo "Patch failed while modifying Mesa source: $(basename "$patch_file")" >&2

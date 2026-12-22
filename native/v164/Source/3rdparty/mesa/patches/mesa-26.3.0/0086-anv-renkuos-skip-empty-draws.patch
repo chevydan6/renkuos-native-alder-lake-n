@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: MIT
+--- a/src/intel/vulkan/genX_cmd_draw.c
++++ b/src/intel/vulkan/genX_cmd_draw.c
+@@ -1307,6 +1307,35 @@ cmd_buffer_post_draw_wa(struct anv_cmd_buffer *cmd_buffer,
+ #define _3DPRIMITIVE_DIRECT GENX(3DPRIMITIVE)
+ #endif
+ 
++/* The RenkuOS kernel validates each 3DPRIMITIVE and rejects a draw with no
++ * instances or no vertices, more than one instance, a nonzero first instance
++ * or more than 1 << 20 vertices or indices. A rejected batch loses the device.
++ * Empty draws do nothing in Vulkan, so drop them here. Report the others once,
++ * because the submit that carries them will fail.
++ */
++#define RENKUOS_MAX_DRAW_COUNT (1u << 20)
++
++static bool
++renkuos_skip_draw(struct anv_cmd_buffer *cmd_buffer, const char *name,
++                  uint32_t count, uint32_t instances, uint32_t first_instance)
++{
++   static int reported;
++
++   if (cmd_buffer->device->info->kmd_type != INTEL_KMD_TYPE_RENKUOS)
++      return false;
++   if (count == 0 || instances == 0)
++      return true;
++   if ((instances > 1 || first_instance != 0 || count > RENKUOS_MAX_DRAW_COUNT) &&
++       p_atomic_xchg(&reported, 1) == 0) {
++      mesa_loge("RenkuOS ANV: %s with %u vertices/indices, %u instances, "
++                "first instance %u is over the kernel draw limit (at most %u "
++                "vertices/indices, 1 instance, first instance 0); the device "
++                "will be lost", name, count, instances, first_instance,
++                RENKUOS_MAX_DRAW_COUNT);
++   }
++   return false;
++}
++
+ void genX(CmdDraw)(
+     VkCommandBuffer                             commandBuffer,
+     uint32_t                                    vertexCount,
+@@ -1319,6 +1348,9 @@ void genX(CmdDraw)(
+ 
+    if (anv_batch_has_error(&cmd_buffer->batch))
+       return;
++   if (renkuos_skip_draw(cmd_buffer, "vkCmdDraw", vertexCount,
++                         instanceCount * gfx->instance_multiplier, firstInstance))
++      return;
+ 
+    const uint32_t count =
+       vertexCount * instanceCount * gfx->instance_multiplier;
+@@ -1428,6 +1460,9 @@ void genX(CmdDrawMultiEXT)(
+    }
+ #else
+    vk_foreach_multi_draw(draw, i, pVertexInfo, drawCount, stride) {
++      if (renkuos_skip_draw(cmd_buffer, "vkCmdDrawMultiEXT", draw->vertexCount,
++                            instanceCount * gfx->instance_multiplier, firstInstance))
++         continue;
+       const uint32_t count = draw->vertexCount * instanceCount;
+       anv_measure_snapshot(cmd_buffer,
+                            INTEL_SNAPSHOT_DRAW,
+@@ -1476,6 +1511,9 @@ void genX(CmdDrawIndexed)(
+ 
+    if (anv_batch_has_error(&cmd_buffer->batch))
+       return;
++   if (renkuos_skip_draw(cmd_buffer, "vkCmdDrawIndexed", indexCount,
++                         instanceCount * gfx->instance_multiplier, firstInstance))
++      return;
+ 
+    const uint32_t count =
+       indexCount * instanceCount * gfx->instance_multiplier;
+@@ -1674,6 +1712,9 @@ void genX(CmdDrawMultiIndexedEXT)(
+    }
+ #else
+    vk_foreach_multi_draw_indexed(draw, i, pIndexInfo, drawCount, stride) {
++      if (renkuos_skip_draw(cmd_buffer, "vkCmdDrawMultiIndexedEXT", draw->indexCount,
++                            instanceCount * gfx->instance_multiplier, firstInstance))
++         continue;
+       const uint32_t count =
+          draw->indexCount * instanceCount * gfx->instance_multiplier;
+       anv_measure_snapshot(cmd_buffer,

@@ -1,7 +1,47 @@
 # SPDX-License-Identifier: MIT
 --- a/src/intel/vulkan/renkuos/anv_kmd_backend.c
 +++ b/src/intel/vulkan/renkuos/anv_kmd_backend.c
-@@ -669,3 +669,6 @@
+@@ -462,15 +462,23 @@ renkuos_queue_submit(struct anv_queue *queue, struct anv_bo *bo,
+    if (!renkuos_prepare_submit(extended, queue->renkuos_queue_handle,
+                                          bo->gem_handle, bo->size,
+                                          command_offset, command_size,
+-                                         &request))
++                                         &request)) {
++      mesa_loge("RenkuOS ANV: command range rejected before submit:"
++                " offset=%"PRIu64" bytes=%"PRIu64"; the device will be lost",
++                command_offset, command_size);
+       return VK_ERROR_FEATURE_NOT_PRESENT;
++   }
+ 
+    if (!queue->device->physical->renkuos_private_rcs) {
+       status_t status = renkuos_render_ioctl(queue->device->fd,
+          INTEL_RENDER_IOCTL_QUEUE_SUBMIT, &request, sizeof(request));
+       VkResult result = renkuos_status_to_vk_result(status);
+-      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         mesa_loge("RenkuOS ANV: submit status=%"PRId32" stage=%"PRIu32
++                   " bytes=%"PRIu64, status, request.failure_stage,
++                   command_size);
+          return result;
++      }
+       return request.sequence != 0 ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+    }
+ 
+@@ -653,6 +661,11 @@ static VkResult
+ renkuos_reject_join(struct anv_cmd_buffer *cmd, const char *reason,
+                     unsigned index, uint32_t total)
+ {
++   /* One line by default: the common queue turns this into device loss. */
++   mesa_loge("RenkuOS ANV: command buffer rejected before submit: reason=%s"
++             " batch=%u bytes=%zu limit=%zu; the device will be lost",
++             reason, index, (size_t)cmd->total_batch_size,
++             (size_t)INTEL_RENDER_MAX_LINEAR_PRIMARY_SIZE);
+    if (debug_get_bool_option("RENKUOS_ANV_TRACE", false)) {
+       char sizes[16 * 12 + 1] = {0};
+       unsigned n = 0;
+@@ -667,7 +680,10 @@ renkuos_reject_join(struct anv_cmd_buffer *cmd, const char *reason,
+          used += len;
+          n++;
        }
 -      fprintf(stderr, "RENKUOS_ANV_PATCH_0080_SUBMISSION_DIAGNOSTICS\n"
 +      _Static_assert(INTEL_RENDER_MAX_LINEAR_PRIMARY_SIZE == 1024 * 1024,
@@ -9,8 +49,26 @@
 +      fprintf(stderr, "RENKUOS_ANV_PATCH_0081_BOUNDED_PRIMARY\n"
 +                      "RENKUOS_ANV_PATCH_0080_SUBMISSION_DIAGNOSTICS\n"
                        "RenkuOS ANV join reject reason=%s index=%u checked=%u"
+               " total=%zu limit=%zu lengths=%s\n", reason, index, total,
+               (size_t)cmd->total_batch_size,
+@@ -846,6 +862,9 @@ renkuos_queue_exec_locked(struct anv_queue *queue, uint32_t wait_count,
+           * converts a failed submission into device loss. The ANV byte
+           * counter includes secondary work and is not an ioctl length.
+           */
++         mesa_loge("RenkuOS ANV: command buffer rejected before submit:"
++                   " reason=batch_count batch_bos=%u; the device will be lost",
++                   list_length(&cmd_buffer->batch_bos));
+          if (debug_get_bool_option("RENKUOS_ANV_TRACE", false)) {
+             fprintf(stderr, "RenkuOS ANV reject reason=batch_count"
+                             " queue=%" PRIu64 " batch_bos=%u"
 --- a/src/intel/vulkan/renkuos/renkuos_transfer_capture.h
 +++ b/src/intel/vulkan/renkuos/renkuos_transfer_capture.h
-@@ -67 +67 @@
+@@ -64,7 +64,7 @@ renkuos_capture_transfers(const uint32_t *words, size_t bytes,
+ 		{UINT32_C(0x7b000005), 7}
+ 	};
+ 
 -	const size_t kMaxBytes = 128 * 1024;
 +	const size_t kMaxBytes = 1024 * 1024;
+ 	const size_t kMinDraws = 1;
+ 	const size_t kMaxDraws = 128;
+ 	const uint64_t kAddressLimit = UINT64_C(1) << 48;

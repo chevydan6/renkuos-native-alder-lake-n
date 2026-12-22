@@ -19,7 +19,8 @@ supports multiple ICD manifests. The selected RenkuOS architecture is Intel
 ANV only for this phase. The CMake platform branch intentionally builds
 without a native window-system backend; the loader's generic headless
 trampoline is available when an ICD advertises `VK_EXT_headless_surface`.
-RenkuOS Vulkan WSI and the ANV native ICD are not implemented by this patch.
+The ANV native ICD and its WSI are not part of this patch. They are in the Mesa
+patches.
 
 The Haiku patch checks real, effective, and saved user and group IDs before
 allowing environment overrides. `tests/run_secure_getenv_haiku_test` exercises
@@ -42,6 +43,51 @@ when `/boot/system/bin/gcc` returned `I/O error` (exit 126). A home-only
 the package remains absent. No native loader build or ICD enumeration test has
 run. No loader or driver files have been copied to or installed on the
 hardware.
+
+## RenkuOS window surfaces
+
+The patch also adds the loader side of the private RenkuOS surface that Mesa's
+WSI (patch 0053) creates. There is no Khronos extension for it; the loader
+exports one function:
+
+```c
+VkResult vkRenkuCreateWindowSurface(VkInstance instance, void *view,
+                                    const VkAllocationCallbacks *pAllocator,
+                                    VkSurfaceKHR *pSurface);
+```
+
+`view` is a `BView *` that is attached to a `BWindow`. The caller must hold
+that window's lock during the call. Create the instance with `VK_KHR_surface`
+enabled. Without it, `vkGetInstanceProcAddr` returns `NULL` for this name and
+the call returns `VK_ERROR_EXTENSION_NOT_PRESENT`. A null `view` returns
+`VK_ERROR_SURFACE_LOST_KHR`. Destroy the surface with `vkDestroySurfaceKHR`.
+
+```c
+typedef VkResult (VKAPI_PTR *PFN_vkRenkuCreateWindowSurface)(
+    VkInstance, void *, const VkAllocationCallbacks *, VkSurfaceKHR *);
+PFN_vkRenkuCreateWindowSurface create = (PFN_vkRenkuCreateWindowSurface)
+    vkGetInstanceProcAddr(instance, "vkRenkuCreateWindowSurface");
+VkSurfaceKHR surface = VK_NULL_HANDLE;
+if (create != NULL && view->LockLooper()) {
+    VkResult result = create(instance, view, NULL, &surface);
+    view->UnlockLooper();
+}
+```
+
+In SDL2's Haiku backend, `SDL_Vulkan_CreateSurface` can do this with a
+`BView` attached to the window's `SDL_BWin`. `SDL_Vulkan_GetInstanceExtensions`
+must report `VK_KHR_surface`. The loader creates the surface right away in every
+ICD that returns `vkRenkuCreateWindowSurface` from its
+`vkGetInstanceProcAddr`. It cannot wait until later, because the window lock
+is only held during this call. Layers do not see the call. ANV offers
+`VK_KHR_surface` and `VK_KHR_swapchain` only when the process runs with
+`RENKUOS_PRIVATE_RCS=1` and `RENKUOS_EXPERIMENTAL_WSI=1`, as root, and with the
+private-RCS kernel setting enabled.
+
+`tests/run_renku_surface_host_test <patched-source> <VulkanHeaders-cmake-dir>
+[cflags]` builds the patched loader for the host with this code enabled. It
+then runs it against a fake ICD to check creation, destruction, a null view,
+ICD failure and the `VK_KHR_surface` gate.
 
 ## x86_64 Jam package build
 

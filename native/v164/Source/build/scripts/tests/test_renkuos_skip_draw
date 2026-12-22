@@ -1,0 +1,19 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+patch="$root/3rdparty/mesa/patches/mesa-26.3.0/0086-anv-renkuos-skip-empty-draws.patch"
+# Take renkuos_skip_draw and its limit from the patch's added lines.
+sed -n '/^+#define RENKUOS_MAX_DRAW_COUNT/,/^+}$/ s/^+//p' "$patch" >"$tmp/renkuos_skip_draw.inc"
+grep -q '^renkuos_skip_draw' "$tmp/renkuos_skip_draw.inc"
+for mode in normal address undefined; do
+	flags=()
+	if [[ $mode != normal ]]; then
+		flags=(-fsanitize="$mode" -fno-sanitize-recover=all)
+	fi
+	"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror "${flags[@]}" \
+		-I"$tmp" "$root/3rdparty/mesa/tests/test_renkuos_skip_draw.cpp" -o "$tmp/check"
+	"$tmp/check"
+done

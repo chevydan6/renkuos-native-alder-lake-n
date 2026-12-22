@@ -322,72 +322,56 @@
 +};
 --- a/src/vulkan/wsi/presenter.cpp
 +++ b/src/vulkan/wsi/presenter.cpp
-@@ -3,3 +3,4 @@
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "presenter.h"
  #include "rgba_copy.h"
--
 +#include "renku_retrace_phase.h"
-+
+ 
  #include <Bitmap.h>
-@@ -15,8 +16,9 @@
+ #include <Screen.h>
+@@ -15,8 +16,18 @@
  struct renku_presenter {
--	renku_presenter(BView* view, BRect bounds)
--		: target(view), bounds(bounds) {}
--	BMessenger target;
--	BRect bounds;
--	uint32_t viewWidth = 0;
--	uint32_t viewHeight = 0;
-+	renku_presenter(BView* view, BRect bounds)
-+		: target(view), bounds(bounds) {}
-+	BMessenger target;
-+	BRect bounds;
-+	renku_retrace_phase* phase = nullptr;
-+	uint32_t viewWidth = 0;
-+	uint32_t viewHeight = 0;
- };
-@@ -39,25 +41,32 @@
- {
--	if (result == nullptr)
--		return RENKU_PRESENT_INVALID_IMAGE;
--	*result = nullptr;
--	if (!width || !height || width > 16384 || height > 16384)
--		return RENKU_PRESENT_INVALID_IMAGE;
--	BView* view = static_cast<BView*>(nativeView);
--	if (!view || !view->Window() || !view->Window()->IsLocked())
--		return RENKU_PRESENT_SURFACE_LOST;
--	BRect bounds(0, 0, width - 1, height - 1);
--	uint32_t viewWidth, viewHeight;
--	if (!view_size(view, viewWidth, viewHeight))
--		return RENKU_PRESENT_INVALID_IMAGE;
--	renku_presenter* presenter = new(std::nothrow) renku_presenter(view, bounds);
--	if (!presenter)
--		return RENKU_PRESENT_NO_MEMORY;
--	if (!presenter->target.IsValid()) {
--		delete presenter;
--		return RENKU_PRESENT_SURFACE_LOST;
--	}
--	presenter->viewWidth = viewWidth;
--	presenter->viewHeight = viewHeight;
--	*result = presenter;
--	return RENKU_PRESENT_OK;
-+	if (result == nullptr)
-+		return RENKU_PRESENT_INVALID_IMAGE;
-+	*result = nullptr;
-+	if (!width || !height || width > 16384 || height > 16384)
-+		return RENKU_PRESENT_INVALID_IMAGE;
-+	BView* view = static_cast<BView*>(nativeView);
-+	if (!view || !view->Window() || !view->Window()->IsLocked())
-+		return RENKU_PRESENT_SURFACE_LOST;
-+	BRect bounds(0, 0, width - 1, height - 1);
-+	uint32_t viewWidth, viewHeight;
-+	if (!view_size(view, viewWidth, viewHeight))
-+		return RENKU_PRESENT_INVALID_IMAGE;
-+	renku_presenter* presenter = new(std::nothrow) renku_presenter(view, bounds);
-+	if (!presenter)
-+		return RENKU_PRESENT_NO_MEMORY;
-+	if (!presenter->target.IsValid()) {
-+		delete presenter;
-+		return RENKU_PRESENT_SURFACE_LOST;
+ 	renku_presenter(BView* view, BRect bounds)
+ 		: target(view), bounds(bounds) {}
++	~renku_presenter()
++	{
++		delete bitmaps[0];
++		delete bitmaps[1];
 +	}
+ 	BMessenger target;
+ 	BRect bounds;
++	// Two frames alternate so the next copy never writes the bitmap that
++	// the view currently shows. Both are replaced when the extent changes.
++	BBitmap* bitmaps[2] = {};
++	uint32_t nextBitmap = 0;
++	renku_retrace_phase* phase = nullptr;
+ 	uint32_t viewWidth = 0;
+ 	uint32_t viewHeight = 0;
+ };
+@@ -33,6 +44,18 @@ view_size(BView* view, uint32_t& width, uint32_t& height)
+ 	return true;
+ }
+ 
++// Pace to the display when the accelerant has a retrace semaphore. Without
++// one, BScreen returns an error at once; pace to 60 Hz so FIFO still holds.
++static status_t
++wait_for_retrace(BScreen& screen)
++{
++	const status_t status = screen.WaitForRetrace(100000);
++	if (status == B_OK || status == B_TIMED_OUT || status == B_WOULD_BLOCK)
++		return status;
++	snooze(16667);
++	return B_OK;
++}
++
+ renku_present_result
+ renku_presenter_create(void* nativeView, uint32_t width, uint32_t height,
+ 	renku_presenter** result)
+@@ -56,6 +79,13 @@ renku_presenter_create(void* nativeView, uint32_t width, uint32_t height,
+ 		delete presenter;
+ 		return RENKU_PRESENT_SURFACE_LOST;
+ 	}
 +	if (renku_retrace_phase::Enabled()) {
 +		presenter->phase = new(std::nothrow) renku_retrace_phase;
 +		if (!presenter->phase) {
@@ -395,38 +379,74 @@
 +			return RENKU_PRESENT_NO_MEMORY;
 +		}
 +	}
-+	presenter->viewWidth = viewWidth;
-+	presenter->viewHeight = viewHeight;
-+	*result = presenter;
-+	return RENKU_PRESENT_OK;
- }
-@@ -69,73 +78,139 @@
+ 	presenter->viewWidth = viewWidth;
+ 	presenter->viewHeight = viewHeight;
+ 	*result = presenter;
+@@ -67,84 +97,169 @@ renku_present_rgba(renku_presenter* p, const uint8_t* pixels,
+ 	size_t available, size_t stride,
+ 	renku_present_timing* timing)
  {
 -	if (!p || !pixels)
--		return RENKU_PRESENT_INVALID_IMAGE;
--	const BRect bounds = p->bounds;
--	const size_t width = bounds.IntegerWidth() + 1;
--	const size_t height = bounds.IntegerHeight() + 1;
++	if (!p)
+ 		return RENKU_PRESENT_INVALID_IMAGE;
++	renku_retrace_phase* phase = p->phase;
++	const bigtime_t deadline = phase ? system_time() + 100000 : 0;
++	renku_phase_slot slot = {};
++	if (phase)
++		++phase->attempts;
++	auto fail = [&](renku_present_result result, const char* reason, status_t detail) {
++		if (phase)
++			phase->Failed(reason, detail, slot, deadline);
++		return result;
++	};
++	auto lockTarget = [&]() -> status_t {
++		const bigtime_t remaining = phase ? deadline - system_time() : 100000;
++		return remaining > 0 ? p->target.LockTargetWithTimeout(remaining) : B_TIMED_OUT;
++	};
++	auto lockFailure = [&](status_t lock, const char* reason) {
++		return fail(lock == B_TIMED_OUT || lock == B_WOULD_BLOCK
++			? RENKU_PRESENT_BUSY : RENKU_PRESENT_SURFACE_LOST, reason, lock);
++	};
++
+ 	const BRect bounds = p->bounds;
+ 	const size_t width = bounds.IntegerWidth() + 1;
+ 	const size_t height = bounds.IntegerHeight() + 1;
 -	if (!present_rows_fit(width, height, stride, available))
 -		return RENKU_PRESENT_INVALID_IMAGE;
--
++	if (!pixels || !present_rows_fit(width, height, stride, available))
++		return fail(RENKU_PRESENT_INVALID_IMAGE, "image", B_ERROR);
+ 
 -	// Resolve the screen under the looper lock. Never wait for retrace with
 -	// the looper locked. The second lock revalidates the view after the wait.
 -	status_t lock = p->target.LockTargetWithTimeout(100000);
--	if (lock != B_OK)
++	status_t lock = lockTarget();
+ 	if (lock != B_OK)
 -		return lock == B_TIMED_OUT || lock == B_WOULD_BLOCK
 -			? RENKU_PRESENT_BUSY : RENKU_PRESENT_SURFACE_LOST;
--	BLooper* initialLooper = nullptr;
--	BView* initialView = dynamic_cast<BView*>(p->target.Target(&initialLooper));
--	if (!initialView || initialView->Looper() != initialLooper || !initialView->Window()) {
--		if (initialLooper)
--			initialLooper->Unlock();
++		return lockFailure(lock, "initial_lock");
+ 	BLooper* initialLooper = nullptr;
+ 	BView* initialView = dynamic_cast<BView*>(p->target.Target(&initialLooper));
+ 	if (!initialView || initialView->Looper() != initialLooper || !initialView->Window()) {
+ 		if (initialLooper)
+ 			initialLooper->Unlock();
 -		return RENKU_PRESENT_SURFACE_LOST;
--	}
--	BScreen screen(initialView->Window());
--	initialLooper->Unlock();
--	if (timing)
--		timing->retrace_us = system_time();
++		return fail(RENKU_PRESENT_SURFACE_LOST, "initial_view", B_ERROR);
+ 	}
+ 	BScreen screen(initialView->Window());
++	BRect region;
++	if (phase)
++		region = initialView->ConvertToScreen(initialView->Bounds());
+ 	initialLooper->Unlock();
++	if (phase && !renku_phase_region(screen, region, width, height, slot))
++		return fail(RENKU_PRESENT_OUT_OF_DATE, "initial_region", B_ERROR);
++
++	// The fence and mapped-memory checks were completed once by the caller.
++	// Keep the same source valid under presenter_lock. Only CPU preparation
++	// can repeat, always before SetViewBitmap. Never wait with a looper held.
++	// The reported wait spans retries. Later stamps describe the final slot.
++	const renku_phase_slot geometry = slot;
+ 	if (timing)
+ 		timing->retrace_us = system_time();
 -	const status_t retrace = screen.WaitForRetrace(100000);
 -	if (timing)
 -		timing->retraced_us = system_time();
@@ -449,82 +469,6 @@
 -	renku_present_result status = RENKU_PRESENT_SURFACE_LOST;
 -	if (view && view->Looper() == looper && view->Window()) {
 -		status = RENKU_PRESENT_OUT_OF_DATE;
--		uint32_t viewWidth, viewHeight;
--		if (view_size(view, viewWidth, viewHeight)
--			&& viewWidth == p->viewWidth && viewHeight == p->viewHeight) {
--			const BRect destination = view->Bounds();
--			if (timing)
--				timing->copy_us = system_time();
--			for (size_t y = 0; y < height; ++y) {
--				const uint8_t* src = pixels + y * stride;
--				uint8_t* dst = static_cast<uint8_t*>(bitmap.Bits())
--					+ y * bitmap.BytesPerRow();
--				copy_rgba_to_bgrx(dst, src, width);
--			}
--			if (timing)
--				timing->copied_us = system_time();
--			view->SetViewBitmap(&bitmap, bounds, destination, B_FOLLOW_LEFT_TOP, 0);
--			view->DrawBitmap(&bitmap, bounds, destination);
--			if (timing)
--				timing->drawn_us = system_time();
--			status = RENKU_PRESENT_OK;
--		}
--	}
--	if (looper)
--		looper->Unlock();
--	return status;
-+	if (!p)
-+		return RENKU_PRESENT_INVALID_IMAGE;
-+	renku_retrace_phase* phase = p->phase;
-+	const bigtime_t deadline = phase ? system_time() + 100000 : 0;
-+	renku_phase_slot slot = {};
-+	if (phase)
-+		++phase->attempts;
-+	auto fail = [&](renku_present_result result, const char* reason, status_t detail) {
-+		if (phase)
-+			phase->Failed(reason, detail, slot, deadline);
-+		return result;
-+	};
-+	auto lockTarget = [&]() -> status_t {
-+		const bigtime_t remaining = phase ? deadline - system_time() : 100000;
-+		return remaining > 0 ? p->target.LockTargetWithTimeout(remaining) : B_TIMED_OUT;
-+	};
-+	auto lockFailure = [&](status_t lock, const char* reason) {
-+		return fail(lock == B_TIMED_OUT || lock == B_WOULD_BLOCK
-+			? RENKU_PRESENT_BUSY : RENKU_PRESENT_SURFACE_LOST, reason, lock);
-+	};
-+
-+	const BRect bounds = p->bounds;
-+	const size_t width = bounds.IntegerWidth() + 1;
-+	const size_t height = bounds.IntegerHeight() + 1;
-+	if (!pixels || !present_rows_fit(width, height, stride, available))
-+		return fail(RENKU_PRESENT_INVALID_IMAGE, "image", B_ERROR);
-+
-+	status_t lock = lockTarget();
-+	if (lock != B_OK)
-+		return lockFailure(lock, "initial_lock");
-+	BLooper* initialLooper = nullptr;
-+	BView* initialView = dynamic_cast<BView*>(p->target.Target(&initialLooper));
-+	if (!initialView || initialView->Looper() != initialLooper || !initialView->Window()) {
-+		if (initialLooper)
-+			initialLooper->Unlock();
-+		return fail(RENKU_PRESENT_SURFACE_LOST, "initial_view", B_ERROR);
-+	}
-+	BScreen screen(initialView->Window());
-+	BRect region;
-+	if (phase)
-+		region = initialView->ConvertToScreen(initialView->Bounds());
-+	initialLooper->Unlock();
-+	if (phase && !renku_phase_region(screen, region, width, height, slot))
-+		return fail(RENKU_PRESENT_OUT_OF_DATE, "initial_region", B_ERROR);
-+
-+	// The fence and mapped-memory checks were completed once by the caller.
-+	// Keep the same source valid under presenter_lock. Only CPU preparation
-+	// can repeat, always before SetViewBitmap. Never wait with a looper held.
-+	// The reported wait spans retries. Later stamps describe the final slot.
-+	const renku_phase_slot geometry = slot;
-+	if (timing)
-+		timing->retrace_us = system_time();
 +	for (unsigned retry = 0; ; ++retry) {
 +		slot = geometry;
 +		if (retry && timing) {
@@ -533,7 +477,7 @@
 +		}
 +		const char* reason = "retrace";
 +		const status_t retrace = phase ? phase->Wait(slot, deadline, reason)
-+			: screen.WaitForRetrace(100000);
++			: wait_for_retrace(screen);
 +		if (timing)
 +			timing->retraced_us = system_time();
 +		if (retrace != B_OK)
@@ -545,11 +489,20 @@
 +			return fail(RENKU_PRESENT_BUSY, "wake_late", B_TIMED_OUT);
 +		}
 +
-+		// A prior app_server bitmap can still be referenced by redraws.
-+		BBitmap bitmap(bounds, B_RGB32);
-+		const status_t init = bitmap.InitCheck();
-+		if (init != B_OK)
++		// The view keeps showing the other bitmap while this one is filled.
++		BBitmap*& slotBitmap = p->bitmaps[p->nextBitmap];
++		if (slotBitmap == nullptr) {
++			slotBitmap = new(std::nothrow) BBitmap(bounds, B_RGB32);
++			if (slotBitmap == nullptr)
++				return fail(RENKU_PRESENT_NO_MEMORY, "bitmap", B_NO_MEMORY);
++		}
++		const status_t init = slotBitmap->InitCheck();
++		if (init != B_OK) {
++			delete slotBitmap;
++			slotBitmap = nullptr;
 +			return fail(RENKU_PRESENT_NO_MEMORY, "bitmap", init);
++		}
++		BBitmap& bitmap = *slotBitmap;
 +		if (timing)
 +			timing->bitmap_us = system_time();
 +		lock = lockTarget();
@@ -562,7 +515,17 @@
 +				looper->Unlock();
 +			return fail(RENKU_PRESENT_SURFACE_LOST, "publish_view", B_ERROR);
 +		}
-+		uint32_t viewWidth, viewHeight;
+ 		uint32_t viewWidth, viewHeight;
+-		if (view_size(view, viewWidth, viewHeight)
+-			&& viewWidth == p->viewWidth && viewHeight == p->viewHeight) {
+-			const BRect destination = view->Bounds();
+-			if (timing)
+-				timing->copy_us = system_time();
+-			for (size_t y = 0; y < height; ++y) {
+-				const uint8_t* src = pixels + y * stride;
+-				uint8_t* dst = static_cast<uint8_t*>(bitmap.Bits())
+-					+ y * bitmap.BytesPerRow();
+-				copy_rgba_to_bgrx(dst, src, width);
 +		if (!view_size(view, viewWidth, viewHeight)
 +			|| viewWidth != p->viewWidth || viewHeight != p->viewHeight) {
 +			looper->Unlock();
@@ -576,8 +539,17 @@
 +				|| !renku_phase_region(current, region, width, height, check)) {
 +				looper->Unlock();
 +				return fail(RENKU_PRESENT_OUT_OF_DATE, "publish_region", B_ERROR);
-+			}
-+		}
+ 			}
+-			if (timing)
+-				timing->copied_us = system_time();
+-			view->SetViewBitmap(&bitmap, bounds, destination, B_FOLLOW_LEFT_TOP, 0);
+-			view->DrawBitmap(&bitmap, bounds, destination);
+-			if (timing)
+-				timing->drawn_us = system_time();
+-			status = RENKU_PRESENT_OK;
+ 		}
+-	}
+-	if (looper)
 +		if (timing)
 +			timing->copy_us = system_time();
 +		for (size_t y = 0; y < height; ++y) {
@@ -603,18 +575,53 @@
 +		}
 +		view->SetViewBitmap(&bitmap, bounds, destination, B_FOLLOW_LEFT_TOP, 0);
 +		view->DrawBitmap(&bitmap, bounds, destination);
++		view->Flush();
++		p->nextBitmap ^= 1;
 +		if (timing)
 +			timing->drawn_us = system_time();
 +		if (phase)
 +			phase->Published(slot);
-+		looper->Unlock();
+ 		looper->Unlock();
+-	return status;
 +		return RENKU_PRESENT_OK;
 +	}
  }
-@@ -154,3 +229,5 @@
+ 
+ void
+ renku_presenter_configure(renku_presenter* p, uint32_t width, uint32_t height,
+ 	uint32_t viewWidth, uint32_t viewHeight)
  {
--	delete p;
+-	p->bounds = BRect(0, 0, width - 1, height - 1);
++	const BRect bounds(0, 0, width - 1, height - 1);
++	if (bounds != p->bounds) {
++		// The view may still show an old bitmap; app_server keeps its own
++		// reference, so deleting the client object here is safe.
++		delete p->bitmaps[0];
++		delete p->bitmaps[1];
++		p->bitmaps[0] = p->bitmaps[1] = nullptr;
++	}
++	p->bounds = bounds;
+ 	p->viewWidth = viewWidth;
+ 	p->viewHeight = viewHeight;
+ }
+@@ -152,6 +267,8 @@ renku_presenter_configure(renku_presenter* p, uint32_t width, uint32_t height,
+ void
+ renku_presenter_destroy(renku_presenter* p)
+ {
 +	if (p && p->phase)
 +		p->phase->Close();
-+	delete p;
+ 	delete p;
  }
+ 
+@@ -235,8 +352,9 @@ renku_surface_watch_start(void* nativeView,
+ 		return RENKU_PRESENT_NO_MEMORY;
+ 	}
+ 	*out = watch;
+-	BScreen screen(view->Window());
+-	*fifoPaced = screen.WaitForRetrace(100000) == B_OK;
++	// renku_present_rgba always paces, falling back to a timer when the
++	// accelerant has no retrace semaphore, so FIFO is always available.
++	*fifoPaced = true;
+ 	return RENKU_PRESENT_OK;
+ }
+ 

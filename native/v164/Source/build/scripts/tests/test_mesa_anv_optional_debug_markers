@@ -1,0 +1,54 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+#
+# A series without a debug/trace patch passes the patch-level check without
+# that patch's marker; a series with the patch still requires it.
+
+set -euo pipefail
+
+[[ $# -eq 0 ]] || {
+	echo "Usage: $0" >&2
+	exit 2
+}
+
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/mesa-anv-optional-markers.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+mkdir -p "$tmp/root/build" "$tmp/root/3rdparty/mesa/patches"
+cp -R "$root/build/scripts" "$tmp/root/build/scripts"
+cp -R "$root/3rdparty/mesa/patches/mesa-26.3.0" "$tmp/root/3rdparty/mesa/patches/"
+check="$tmp/root/build/scripts/check_mesa_anv_patch_level"
+writer="$tmp/root/build/scripts/write_mesa_anv_build_note.py"
+
+# Every marker the current checker greps for, except the 0076 debug marker.
+grep -oE "RENKUOS_ANV_PATCH_[0-9]{4}_[A-Z_]+|'RENKUOS_PRIVATE_RCS'" "$root/build/scripts/check_mesa_anv_patch_level" |
+	tr -d "'" | sort -u | grep -v '_0076_' | tr '\n' '\0' > "$tmp/no-0076.so"
+
+if "$check" "$tmp/no-0076.so" 2> "$tmp/with-patch.stderr"; then
+	echo "Library without the 0076 marker passed while 0076 is in the series" >&2
+	exit 1
+fi
+grep -Fq 'lacks the Mesa 0076 frame state marker' "$tmp/with-patch.stderr"
+if python3 -I "$writer" --library "$tmp/no-0076.so" --output "$tmp/with.json" 2> /dev/null; then
+	echo "Build note accepted a library without the 0076 marker while 0076 is in the series" >&2
+	exit 1
+fi
+
+rm "$tmp/root/3rdparty/mesa/patches/mesa-26.3.0/"0076-*.patch
+"$check" "$tmp/no-0076.so"
+python3 -I "$writer" --library "$tmp/no-0076.so" --output "$tmp/without.json"
+if grep -Fq '_0076_' "$tmp/without.json"; then
+	echo "Build note still lists the 0076 marker after 0076 left the series" >&2
+	exit 1
+fi
+
+# Functional markers stay required whatever the series holds.
+rm "$tmp/root/3rdparty/mesa/patches/mesa-26.3.0/"0084-*.patch
+tr '\0' '\n' < "$tmp/no-0076.so" | grep -v '_0084_' | tr '\n' '\0' > "$tmp/no-0084.so"
+if "$check" "$tmp/no-0084.so" 2> /dev/null; then
+	echo "Library without the functional 0084 marker passed" >&2
+	exit 1
+fi
+
+echo "Debug/trace markers follow the series; functional markers stay required"

@@ -4,6 +4,20 @@ This patch targets the Mesa 26.3.0 source archive pinned for the RenkuOS
 ANV work (SHA-256
 `91d729aa68bb89e4ec857841300bbe922bcb3e52b1f97566ca83930d3b28343a`).
 
+The series in this directory is 0001-0032, 0053, 0054, 0056-0060, 0064-0077
+and 0080-0086. No files 0033-0052, 0055, 0061-0063, 0078 or 0079 exist.
+Sections below that describe those numbers are history. Their changes were
+folded into later patches (the private RCS path into 0069, for example) or
+dropped. Read the patch files, not this README, for what the series applies.
+
+Patch `0086` drops draws with no instances or no vertices/indices on the
+RenkuOS kernel, which rejects them, and the rejection would lose the device.
+Vulkan allows such draws and they do nothing. It also prints one line to
+stderr for the first draw over the kernel's limits (one instance, first
+instance 0, at most 1 << 20 vertices/indices). Such a draw still reaches the
+kernel, which rejects it. `build/scripts/tests/test_renkuos_skip_draw` checks
+both cases.
+
 Patch `0053` restores the RenkuOS WSI source overlay that was present in the
 retained V80 native build source but missing from the pristine Mesa archive
 and earlier numbered patch series. It adds the presenter/readback sources and
@@ -21,7 +35,11 @@ incompatible tree. Re-extract the pinned archive if a patch fails partway
 through.
 
 Before package staging, `build/scripts/check_mesa_anv_patch_level` requires
-the 0032 and 0064 through 0076 binary markers and emits deterministic
+the binary markers of 0032, 0064-0077 and 0080-0085. The markers of the debug
+and trace patches (0064, 0065, 0067, 0068, 0070, 0073, 0075-0077 and 0080)
+are required only while that patch file is in this directory. Later patches
+use them as context, so they can't be removed yet without regenerating the
+patches that follow. The check emits deterministic
 metadata containing every numbered patch payload hash and the required marker
 hashes. The package script checks the staged DSO and extracts the final package
 to verify its DSO is identical to the validated build input; it writes a
