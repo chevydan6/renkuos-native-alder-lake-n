@@ -34,6 +34,7 @@
 #include <unistd.h>
 #include "AlderLakeHdmiPowerPrerequisites.h"
 #include "AlderLakeTypeCMmio.h"
+#include "DdiPolicy.h"
 
 #include <new>
 
@@ -48,6 +49,17 @@
 
 #define ERROR(x...) _sPrintf("intel_extreme: " x)
 #define CALLED(x...) TRACE("CALLED %s\n", __PRETTY_FUNCTION__)
+
+
+static bool
+is_verified_n100()
+{
+	const intel_shared_info& shared = *gInfo->shared_info;
+	return gInfo->has_shared_layout
+		&& shared.device_type.IsModel(INTEL_MODEL_ALDM)
+		&& shared.gpu_pci_vendor == 0x8086 && shared.gpu_pci_device == 0x46d1
+		&& shared.gpu_pci_revision == 0;
+}
 
 
 static bool
@@ -2550,26 +2562,14 @@ DigitalDisplayInterface::IsConnected()
 	}
 
 	if (edidDetected) {
-		for (uint32 pipeCnt = 0; pipeCnt < 3; pipeCnt++) {
-			uint32 pipeReg = 0;
-			switch (pipeCnt) {
-				case 1:
-					pipeReg = PIPE_DDI_FUNC_CTL_B;
-					break;
-				case 2:
-					pipeReg = PIPE_DDI_FUNC_CTL_C;
-					break;
-				default:
-					pipeReg = PIPE_DDI_FUNC_CTL_A;
-					break;
-			}
-			pipeState = read32(pipeReg);
-			if ((pipeState & PIPE_DDI_FUNC_CTL_ENABLE) == 0) {
-				TRACE("%s: Connected, unused pipe available\n", __func__);
-				return true;
-			}
+		const uint32 pipeStates[3] = {read32(PIPE_DDI_FUNC_CTL_A),
+			read32(PIPE_DDI_FUNC_CTL_B), read32(PIPE_DDI_FUNC_CTL_C)};
+		if (ddi_accept_unlit_port(pipeStates, PIPE_DDI_FUNC_CTL_ENABLE,
+				is_verified_n100())) {
+			TRACE("%s: Connected, pipe available\n", __func__);
+			return true;
 		}
-		TRACE("%s: No pipe available, ignoring connected screen\n", __func__);
+		TRACE("%s: Connected but no usable pipe, ignoring screen\n", __func__);
 	}
 
 	TRACE("%s: Not connected\n", __func__);
@@ -2901,6 +2901,15 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 	if (fHdmiContext != NULL || request_type_c_raster(PortIndex()))
 		return _SetRasterMode(target);
 
+	// Alder Lake Type-C ports need their own PHY and PLL sequence. The combo
+	// PHY path below would reprogram a DPLL that drives another output.
+	if (gInfo->shared_info->device_type.IsModel(INTEL_MODEL_ALDM)
+		&& (PortIndex() == INTEL_PORT_F || PortIndex() == INTEL_PORT_G)) {
+		ERROR("%s: %s: Type-C mode setting not supported\n", __func__,
+			PortName());
+		return B_NOT_SUPPORTED;
+	}
+
 	display_timing hardwareTarget = target->timing;
 	bool needsScaling = false;
 	if ((PortIndex() == INTEL_PORT_A)
@@ -3029,20 +3038,11 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 		// Configure DPLL mapping to port then turn on DPLL clock
 		uint32 config = read32(TGL_DPCLKA_CFGCR0);
 		TRACE("PLL configuration before changes: %" B_PRIx32 "\n", config);
-		if (chosenPLL == 0) {
-			config |= TGL_DPCLKA_DDIA_CLOCK_OFF;
-			config &= ~TGL_DPCLKA_DDIA_CLOCK_SELECT;
-			write32(TGL_DPCLKA_CFGCR0, config);
-			config &= ~TGL_DPCLKA_DDIA_CLOCK_OFF;
-			write32(TGL_DPCLKA_CFGCR0, config);
-		} else {
-			config |= TGL_DPCLKA_DDIB_CLOCK_OFF;
-			config &= ~TGL_DPCLKA_DDIB_CLOCK_SELECT;
-			config |= 1 << TGL_DPCLKA_DDIB_CLOCK_SELECT_SHIFT;
-			write32(TGL_DPCLKA_CFGCR0, config);
-			config &= ~TGL_DPCLKA_DDIB_CLOCK_OFF;
-			write32(TGL_DPCLKA_CFGCR0, config);
-		}
+		uint32 values[2];
+		tgl_dpclka_route(config, PortIndex(), chosenPLL, values);
+		write32(TGL_DPCLKA_CFGCR0, values[0]);
+		write32(TGL_DPCLKA_CFGCR0, values[1]);
+		config = values[1];
 		TRACE("PLL configuration after changes: %" B_PRIx32 "\n", config);
 	}
 

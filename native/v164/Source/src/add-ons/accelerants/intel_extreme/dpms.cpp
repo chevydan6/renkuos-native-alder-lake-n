@@ -9,6 +9,7 @@
 
 #include "accelerant_protos.h"
 #include "accelerant.h"
+#include "DdiPolicy.h"
 
 
 #undef TRACE
@@ -26,25 +27,20 @@
 static status_t
 enable_all_pipes(bool enable)
 {
-	// Go over each port and enable pipe/plane
-	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL)
-			continue;
-		if (!gInfo->ports[i]->IsConnected())
-			continue;
-		if (gInfo->ports[i]->GetPipe() == NULL)
-			continue;
-
-		status_t status = gInfo->ports[i]->Power(enable);
-		if (status != B_OK)
-			return status;
-	}
+	// Go over each port and enable pipe/plane. A port that fails must not
+	// keep the remaining ports dark; report the first failure afterwards.
+	status_t status = ddi_power_ports(gInfo->ports, gInfo->port_count,
+		[enable](Port* port) -> status_t {
+			if (!port->IsConnected() || port->GetPipe() == NULL)
+				return B_OK;
+			return port->Power(enable);
+		});
 
 	read32(INTEL_DISPLAY_A_BASE);
 		// flush the possibly cached PCI bus writes
 
 	set_frame_buffer_base();
-	return B_OK;
+	return status;
 }
 
 
@@ -90,6 +86,7 @@ status_t
 set_display_power_mode(uint32 mode)
 {
 	uint32 monitorMode = 0;
+	status_t result = B_OK;
 	bool useLegacyPll = !gInfo->shared_info->device_type.InGroup(INTEL_GROUP_ALD);
 
 	if (mode == B_DPMS_ON) {
@@ -123,8 +120,8 @@ set_display_power_mode(uint32 mode)
 			}
 		}
 
-		status_t status = enable_all_pipes(true);
-		if (status != B_OK) return status;
+		// Finish turning on the other outputs even if one port fails.
+		result = enable_all_pipes(true);
 	}
 
 	wait_for_vblank();
@@ -182,7 +179,7 @@ set_display_power_mode(uint32 mode)
 
 	read32(INTEL_DISPLAY_A_BASE);
 		// flush the possibly cached PCI bus writes
-	return B_OK;
+	return result;
 }
 
 

@@ -131,12 +131,9 @@ get_accelerant_hook(uint32 feature, void* data)
 		case B_SCREEN_TO_SCREEN_BLIT:
 		case B_FILL_RECTANGLE:
 		case B_INVERT_RECTANGLE:
-			// These families have no working legacy command submission or
-			// engine synchronization (see intel_wait_engine_idle()).
-			if (gInfo->shared_info->device_type.InFamily(INTEL_FAMILY_LAKE)
-				|| gInfo->shared_info->device_type.InFamily(INTEL_FAMILY_SOC0)) {
+			// Alder Lake has no legacy command submission (no ring buffer).
+			if (gInfo->shared_info->device_type.InGroup(INTEL_GROUP_ALD))
 				return NULL;
-			}
 
 			if (feature == B_SCREEN_TO_SCREEN_BLIT)
 				return (void*)intel_screen_to_screen_blit;
