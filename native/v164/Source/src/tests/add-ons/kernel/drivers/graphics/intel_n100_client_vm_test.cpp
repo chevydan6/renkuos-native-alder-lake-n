@@ -2149,10 +2149,84 @@ TestSubmissionArenaAnalyzesOnlyMatchingStagedClientSnapshots()
 }
 
 
+// Client range checks decide from the containing binding instead of walking
+// every page. Compare them with the page walk across binding edges, gaps,
+// read-only and kernel-owned mappings.
+static void
+TestClientRangeChecksMatchPageWalk()
+{
+	FakeVmBackend backend;
+	IntelN100ClientVm vm;
+	assert(vm.Initialize(backend.Backend(), IntelN100DirectoryUncached));
+	const uint64_t base = UINT64_C(0x7ff000000000);
+	struct Mapping { uint64_t handle; size_t page; uint64_t address;
+		size_t bytes; bool writable; bool kernelOwned; };
+	const Mapping mappings[] = {
+		{10, 0, base, 3 * 4096, true, false},
+		{11, 3, base + 3 * 4096, 2 * 4096, false, false},
+		{12, 5, base + 6 * 4096, 4096, true, true},
+		{13, 6, base + 7 * 4096, 2 * 4096, true, false},
+		{14, 8, base + (UINT64_C(1) << 21) - 4096, 2 * 4096, false, false}
+	};
+	for (const Mapping& m : mappings) {
+		assert(m.kernelOwned
+			? vm.BindKernelOwned(m.handle, backend.backingPages[m.page],
+				m.address, m.bytes, 3, m.writable)
+			: vm.Bind(m.handle, backend.backingPages[m.page], m.address,
+				m.bytes, 3, m.writable));
+	}
+	uint64_t root = 0;
+	uint64_t lease = 0;
+	assert(vm.AcquireRoot(root, lease));
+	const uint64_t starts[] = {base - 4096, base, base + 1, base + 4095,
+		base + 2 * 4096 + 17, base + 3 * 4096, base + 5 * 4096,
+		base + 6 * 4096, base + 7 * 4096 + 8,
+		base + (UINT64_C(1) << 21) - 4096, base + (UINT64_C(1) << 21) - 4,
+		base + (UINT64_C(1) << 21)};
+	const size_t lengths[] = {1, 4, 4095, 4096, 4097, 2 * 4096,
+		3 * 4096, 5 * 4096, 9 * 4096};
+	unsigned allowed = 0;
+	for (uint64_t start : starts) {
+		for (size_t length : lengths) {
+			for (int writes = 0; writes < 2; ++writes) {
+				const Mapping* owner = NULL;
+				for (const Mapping& m : mappings) {
+					if (!m.kernelOwned && start >= m.address
+						&& start + length <= m.address + m.bytes)
+						owner = &m;
+				}
+				const bool expected = owner != NULL
+					&& vm.MappedGpuRangeAllowed(start, length, writes != 0);
+				assert(vm.ClientBufferRangeAllowed(start, length, writes != 0)
+					== expected);
+				IntelN100ClientVm::ClientRange range = {};
+				assert(vm.ResolveClientRangeForSnapshot(lease, start, length,
+					writes != 0, range) == expected);
+				assert(!expected || (range.handle == owner->handle
+					&& range.requestedAddress == start
+					&& range.offset == start - owner->address));
+				if (owner != NULL) {
+					assert(vm.ResolveClientBufferRangeForSnapshot(lease,
+						owner->handle, start - owner->address, length,
+						writes != 0, range) == expected);
+				}
+				allowed += expected;
+			}
+		}
+	}
+	assert(allowed != 0);
+	assert(vm.ReleaseRoot(lease, true));
+	for (const Mapping& m : mappings)
+		assert(vm.Unbind(m.handle, false));
+	assert(vm.Release());
+}
+
+
 int
 main()
 {
 	TestBindMapsPagesAndUnbindMarksWrites();
+	TestClientRangeChecksMatchPageWalk();
 	TestKernelOwnedRangeAllocatorSkipsClientAndNullMappings();
 	TestLowOwnerRangePlacement();
 	TestKernelOwnedImageBindsContiguousSegmentsWithExactPermissions();
