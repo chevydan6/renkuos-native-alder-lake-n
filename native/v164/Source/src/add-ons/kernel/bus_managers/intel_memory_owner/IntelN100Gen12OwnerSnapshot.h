@@ -1489,6 +1489,17 @@ public:
 		PlannedSpan spans[kMaxResources];
 	};
 
+	// GetOperation fills a 6 KiB Analysis. Keep it in a leaf frame of its own
+	// so it is not live on the kernel stack under BuildSampledSnapshot.
+	__attribute__((noinline))
+	static bool StagedOperationIsRectangleCopy(
+		const Analyzer::StagedDrawAnalysis& staged, size_t index)
+	{
+		Analyzer::Analysis operation = {};
+		return staged.GetOperation(index, operation)
+			&& operation.rectangleCopy.valid;
+	}
+
 	static Result PlanStagedPairedReadbacks(uint64_t commandGpu,
 		size_t commandBytes, const Analyzer::StagedDrawAnalysis& staged,
 		const ShaderSpan (&fragmentShaders)[Analyzer::StagedDrawAnalysis::kMaxOperationCount],
@@ -1518,11 +1529,9 @@ public:
 
 		size_t dynamicBytes = 32;
 		for (size_t i = 0; i < 2; ++i) {
-			Analyzer::Analysis operation = {};
 			if (operationIndices[i] != i || viewLeases[i] != lease
 				|| viewTickets[i] != ticket
-				|| !staged.GetOperation(i, operation)
-				|| !operation.rectangleCopy.valid
+				|| !StagedOperationIsRectangleCopy(staged, i)
 				|| targets[i].RenderFootprint().layout != Validator::kLinearRgba8Target
 				|| !targets[i].Target().clientOwned || targets[i].Target().handle == 0
 				|| targets[i].Target().requestedBytes == 0

@@ -2195,6 +2195,9 @@ private:
 						return Finish(report, failure, segment, offset, packet,
 							candidate.packetCount, 0);
 					}
+					if (!IntelN100Gen12PrimitiveDecoder::WithinExecutionLimits(draw))
+						return Finish(report, UnsupportedPacket, segment, offset,
+							packet, candidate.packetCount, 0);
 					if (pass && pair->next && (topology != 4 || draw.instanceCount != 1
 						|| draw.firstInstance || draw.geometry.indexed))
 						return Finish(report, UnsupportedPacket, segment, offset,

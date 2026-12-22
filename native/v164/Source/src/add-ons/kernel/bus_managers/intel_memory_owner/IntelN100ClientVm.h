@@ -1042,6 +1042,17 @@ public:
 		}
 	}
 
+	// BindInternal maps every page of a binding with one writable flag, and
+	// bindings never overlap, so for any interval inside a mapped binding of a
+	// Ready VM the per-page walk in MappedGpuRangeAllowed gives this result.
+	// Analyzer checks run under the global buffer lock and may cover hundreds
+	// of MiB per draw; the walk costs one table-list search per level and page.
+	bool MappedBindingAllows(const Binding& binding, bool deviceWrites) const
+	{
+		return fState == Ready && fVm.CurrentState() == IntelN100PpgttVm::Ready
+			&& binding.mapped && (!deviceWrites || binding.writable);
+	}
+
 	// Validate a client-visible resource range against one mapped, user-owned
 	// binding. Generic page-table checks also see kernel-owned queue mappings;
 	// user draw descriptors must never be allowed to name those ranges.
@@ -1053,7 +1064,6 @@ public:
 			|| (uint64_t)length > addressLimit - gpuAddress)
 			return false;
 
-		bool belongsToClientBuffer = false;
 		for (const Binding* binding = fBindings; binding != NULL;
 			binding = binding->next) {
 			if (binding->kernelOwned || !binding->mapped
@@ -1061,11 +1071,9 @@ public:
 				|| gpuAddress >= binding->gpuEnd
 				|| (uint64_t)length > binding->gpuEnd - gpuAddress)
 				continue;
-			belongsToClientBuffer = true;
-			break;
+			return MappedBindingAllows(*binding, deviceWrites);
 		}
-		return belongsToClientBuffer
-			&& MappedGpuRangeAllowed(gpuAddress, length, deviceWrites);
+		return false;
 	}
 
 	struct ClientRange {
@@ -1104,7 +1112,7 @@ public:
 				|| (uint64_t)length > binding->gpuEnd - gpuAddress)
 				continue;
 
-			if (!MappedGpuRangeAllowed(gpuAddress, length, deviceWrites))
+			if (!MappedBindingAllows(*binding, deviceWrites))
 				return false;
 			ClientRange resolved = {};
 			resolved.handle = binding->handle;
@@ -1148,7 +1156,7 @@ public:
 				return false;
 
 			const uint64_t gpuAddress = binding->gpuAddress + offset;
-			if (!MappedGpuRangeAllowed(gpuAddress, length, deviceWrites))
+			if (!MappedBindingAllows(*binding, deviceWrites))
 				return false;
 
 			range.handle = binding->handle;
