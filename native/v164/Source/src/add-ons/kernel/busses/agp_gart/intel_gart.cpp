@@ -804,11 +804,12 @@ intel_map(intel_info &info)
 		return B_BAD_VALUE;
 	}
 
-	// TODO: Review the pre-Gen8 layouts.
-	if (info.type->Generation() >= 8) {
+	// TODO: Review the pre-Alder Lake layouts. Only Alder Lake is tested with
+	// the 8 MiB GTTMMADR offset; other generations keep the previous base.
+	if (info.type->InGroup(INTEL_GROUP_ALD)) {
 		uint64_t gttBase;
 		if (!intel_gen8_gtt_base(addr, barSize, gttSize, &gttBase)) {
-			ERROR("invalid Gen8+ GTT range in MMIO BAR\n");
+			ERROR("invalid Alder Lake GTT range in MMIO BAR\n");
 			return B_BAD_VALUE;
 		}
 		info.gtt_physical_base = gttBase;

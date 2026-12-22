@@ -28,6 +28,9 @@ struct intel_render_client {
 	uint64 buffer_session;
 	int32 private_rcs_admitted;
 	int32 queue_created;
+	// Guards lastQueueFailureInfo: threads of the owner team may submit and
+	// query on the same descriptor at once.
+	mutex failureLock;
 	intel_render_queue_failure_info lastQueueFailureInfo;
 };
 
@@ -82,6 +85,7 @@ render_device_open(const char* name, uint32 /*flags*/, void** _cookie)
 	client->private_rcs_admitted = 0;
 	client->queue_created = 0;
 	client->lastQueueFailureInfo = {};
+	mutex_init(&client->failureLock, "intel render failure info");
 
 	intel_render_buffer_objects_module_info* buffers = NULL;
 	status = get_module(INTEL_RENDER_BUFFER_OBJECTS_MODULE_NAME,
@@ -166,6 +170,7 @@ render_device_free(void* data)
 	}
 	if (atomic_get(&client.queue_created) != 0)
 		log_vblank_counts(client);
+	mutex_destroy(&client.failureLock);
 	free(data);
 	return B_OK;
 }
@@ -196,8 +201,11 @@ render_queue_ioctl(intel_render_client& client, uint32 opcode, void* buffer,
 			return B_BAD_ADDRESS;
 		if (!IntelRenderQueueFailureInfoRequestIsValid(&request, bufferLength))
 			return B_BAD_VALUE;
-		const intel_render_queue_failure_info& last =
-			client.lastQueueFailureInfo;
+		intel_render_queue_failure_info last;
+		{
+			MutexLocker locker(client.failureLock);
+			last = client.lastQueueFailureInfo;
+		}
 		if (last.queue_handle != request.queue_handle
 			|| last.failure_stage == INTEL_RENDER_QUEUE_FAILURE_NONE
 			|| (last.flags & INTEL_RENDER_QUEUE_FAILURE_INFO_STATUS_VALID) == 0) {
@@ -282,21 +290,22 @@ render_queue_ioctl(intel_render_client& client, uint32 opcode, void* buffer,
 			} else {
 				if (!withScratch)
 					memcpy(&request, &legacy, sizeof(legacy));
-				client.lastQueueFailureInfo = {};
+				intel_render_queue_failure_info failure = {};
 				status = queues->submit(client.buffer_session,
 					request.queue_handle, request.command_buffer_handle,
 					request.command_offset, request.command_size,
 					request.scratch_buffer_handle, request.scratch_offset,
-					&request.sequence, &request.failure_stage,
-					&client.lastQueueFailureInfo);
+					&request.sequence, &request.failure_stage, &failure);
 				if (status == B_OK && request.sequence == 0)
 					status = B_BAD_DATA;
 				if (request.failure_stage != INTEL_RENDER_QUEUE_FAILURE_NONE
-					&& (client.lastQueueFailureInfo.queue_handle
-							!= request.queue_handle
-						|| client.lastQueueFailureInfo.failure_stage
-							!= request.failure_stage)) {
-					client.lastQueueFailureInfo = {};
+					&& (failure.queue_handle != request.queue_handle
+						|| failure.failure_stage != request.failure_stage)) {
+					failure = {};
+				}
+				{
+					MutexLocker locker(client.failureLock);
+					client.lastQueueFailureInfo = failure;
 				}
 				if ((status == B_OK || request.failure_stage
 						!= INTEL_RENDER_QUEUE_FAILURE_NONE)
