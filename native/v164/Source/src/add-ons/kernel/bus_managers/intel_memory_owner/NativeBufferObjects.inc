@@ -4396,7 +4396,11 @@ RenderQueueWritebackOutput(void* context)
 	const auto& linear = footprint.linearRgba8;
 	uint64 offset = 0;
 	bool sample = false;
-	if (request.clientTargetGpu != 0 && request.ownerTargetCpu != NULL
+	// The probe and its log lines run inside the owner window: sampled
+	// frames only. A failed write still faults the transaction and is
+	// reported by the transaction result line.
+	if (request.service != NULL
+		&& request.clientTargetGpu != 0 && request.ownerTargetCpu != NULL
 		&& footprint.layout == Target::kLinearRgba8Target
 		&& linear.width != 0 && linear.height != 0
 		&& linear.baseAddress == request.clientTargetGpu
@@ -4816,6 +4820,32 @@ RenderQueueBootstrapOwner(void* context)
 }
 
 
+// Printed for sampled frames before publication, and after any failed
+// transaction (from RenderQueueSubmitClient), outside the CSB wait.
+static void __attribute__((noinline))
+RenderQueueLogOwnerImage(const RenderQueueTransactionContext& request)
+{
+	const auto& drawImage = request.storage->drawImage;
+	dprintf("private RCS owner image prepared queue=%" B_PRIu64
+		" sequence=%u root_lease=%" B_PRIu64
+		" client_desc=%016" B_PRIx64 " retire_desc=%016" B_PRIx64
+		" cookie_gpu=%016" B_PRIx64 " hwsp=%016" B_PRIx64
+		" client_ctx=%016" B_PRIx64 " retire_ctx=%016" B_PRIx64
+		" client_ring=%016" B_PRIx64 " retire_ring=%016" B_PRIx64
+		" batch=%016" B_PRIx64 " command_bytes=%" B_PRIuSIZE
+		" image_bytes=%" B_PRIuSIZE " mapping_bytes=%" B_PRIuSIZE
+		" draw_bindings=%u auxiliary_bound=%u bank=%u\n",
+		request.queueSequence, request.sequence, request.lease,
+		request.image.clientDescriptor, request.image.retireDescriptor,
+		request.image.cookieGpu, request.image.hwspGgtt,
+		request.backing.clientContextGgtt, request.backing.retireContextGgtt,
+		request.backing.clientRingGgtt, request.backing.retireRingGgtt,
+		drawImage.gpuBase, drawImage.commandBytes, drawImage.imageBytes,
+		drawImage.imageMappingBytes, request.storage->drawSegmentCount,
+		uint32(request.storage->auxiliaryBound), request.backing.bank);
+}
+
+
 static bool
 RenderQueuePrepareClient(void* context)
 {
@@ -4857,27 +4887,10 @@ RenderQueuePrepareClient(void* context)
 		backing.clientRing, QueueImage::kRingBytes, backing.retireRing,
 		QueueImage::kRingBytes, retire.batch,
 		QueueImage::kRingBytes, request.image);
-	if (built) {
+	if (built)
 		request.independentRetirement = true;
-		const auto& drawImage = request.storage->drawImage;
-		dprintf("private RCS owner image prepared queue=%" B_PRIu64
-			" sequence=%u root_lease=%" B_PRIu64
-			" client_desc=%016" B_PRIx64 " retire_desc=%016" B_PRIx64
-			" cookie_gpu=%016" B_PRIx64 " hwsp=%016" B_PRIx64
-			" client_ctx=%016" B_PRIx64 " retire_ctx=%016" B_PRIx64
-			" client_ring=%016" B_PRIx64 " retire_ring=%016" B_PRIx64
-			" batch=%016" B_PRIx64 " command_bytes=%" B_PRIuSIZE
-			" image_bytes=%" B_PRIuSIZE " mapping_bytes=%" B_PRIuSIZE
-			" draw_bindings=%u auxiliary_bound=%u bank=%u\n",
-			request.queueSequence, request.sequence, request.lease,
-			request.image.clientDescriptor, request.image.retireDescriptor,
-			request.image.cookieGpu, request.image.hwspGgtt,
-			backing.clientContextGgtt, backing.retireContextGgtt,
-			backing.clientRingGgtt, backing.retireRingGgtt,
-			drawImage.gpuBase, drawImage.commandBytes, drawImage.imageBytes,
-			drawImage.imageMappingBytes, request.storage->drawSegmentCount,
-			uint32(request.storage->auxiliaryBound), backing.bank);
-	}
+	if (built && request.service != NULL)
+		RenderQueueLogOwnerImage(request);
 	return built;
 }
 
@@ -5170,15 +5183,17 @@ RenderQueueSubmitClient(void* context)
 		&& drawImage->lifetimeToken == request.lease;
 	const uint32 imageBound = request.storage != NULL
 		&& request.storage->drawBound;
+	const uint64 batchGpu = drawImage != NULL ? drawImage->gpuBase : 0;
+	const size_t batchBytes = drawImage != NULL ? drawImage->commandBytes : 0;
+	const bool ok = RenderQueueRunClientTransaction(context, request.hardware,
+		request.deadline);
+	// Both receipt lines are printed after the GPU work has completed or
+	// failed, so serial logging can't eat into the CSB wait.
 	dprintf("private RCS client submit begin queue=%" B_PRIu64
 		" sequence=%u batch=%" B_PRIx64 " bytes=%" B_PRIuSIZE
 		" image_built=%u image_bound=%u root_lease=%" B_PRIu64 "\n",
-		request.queueSequence, request.sequence,
-		drawImage != NULL ? drawImage->gpuBase : 0,
-		drawImage != NULL ? drawImage->commandBytes : 0,
+		request.queueSequence, request.sequence, batchGpu, batchBytes,
 		imageBuilt, imageBound, request.lease);
-	const bool ok = RenderQueueRunClientTransaction(context, request.hardware,
-		request.deadline);
 	if (sRenderQueueTransactionConstructed) {
 		const auto& report = sRenderQueueTransaction.LastReport();
 		request.trace.operand = (uint64(report.stage) << 32) | report.error;
@@ -5237,9 +5252,14 @@ RenderQueueSubmitClient(void* context)
 					event.waitDetail);
 			}
 		}
+		if (!ok && request.service == NULL
+			&& request.independentRetirement)
+			RenderQueueLogOwnerImage(request);
 		if (!ok && report.published && report.resourcesRetained)
 			RenderQueueLogStalledDraw(request);
-		RenderQueueLogProgressSamples(request, report.csb);
+		// Up to eight more lines: failures and sampled frames only.
+		if (!ok || request.service != NULL)
+			RenderQueueLogProgressSamples(request, report.csb);
 		if (!ok && !request.setupOnly && report.published && report.resourcesRetained) {
 			if (report.csb.error == IntelN100CsbReader::Deadline)
 				RenderQueueObserveAfterDeadline(request);
