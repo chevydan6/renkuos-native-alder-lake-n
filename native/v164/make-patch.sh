@@ -19,10 +19,28 @@ out=$(realpath -m "$2")
     { echo "$base has local changes" >&2; exit 1; }
 (cd "$overlay/Source" && sha256sum -c --quiet ../SHA256SUMS)
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
-git -C "$base" worktree add -q --detach "$work/tree" "$base_rev"
-cp -a "$overlay/Source/." "$work/tree/"
-git -C "$work/tree" add -A
-git -C "$work/tree" diff --cached --binary --full-index "$base_rev" > "$out"
-git -C "$base" worktree remove --force "$work/tree"
+cleanup() {
+    local status=$?
+    if ! git -C "$base" worktree remove --force "$work/tree" 2>/dev/null; then
+        # Worktree creation can fail before registration.
+        if [[ -e "$work/tree/.git" ]]; then
+            echo "Could not remove temporary worktree $work/tree" >&2
+            exit 1
+        fi
+    fi
+    rm -rf -- "$work"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+git -C "$base" worktree add -q --detach --no-checkout "$work/tree" "$base_rev"
+git -C "$work/tree" read-tree "$base_rev"
+(
+    cd "$overlay/Source"
+    find . -type f -print0 |
+        git -C "$work/tree" --work-tree="$PWD" --literal-pathspecs add --sparse -f \
+            --pathspec-from-file=- --pathspec-file-nul
+)
+git -C "$work/tree" diff --cached --binary --full-index "$base_rev" -- > "$out"
 echo "Wrote $out ($(grep -c '^diff --git' "$out") files)"

@@ -11,7 +11,7 @@ still restricted to the private test configuration.
 - [Mesa 26.3.0 ANV patches](Source/3rdparty/mesa/patches/mesa-26.3.0/) and [Vulkan loader](Source/3rdparty/vulkan-loader/)
 - [Graphics regression tests](Source/src/tests/add-ons/kernel/drivers/graphics/)
 
-## Reconstruct the graphics sources
+## Reconstruct the graphics sources at the pinned revision
 
 Use a new directory. The commands below assume this repository is the
 current directory. The pinned base is available from the public Source fork.
@@ -26,18 +26,23 @@ cd ../renku-v164
 sha256sum -c "$overlay/SHA256SUMS"
 ```
 
-Copy the overlay only onto that pinned revision. Its files are whole
-copies, so copying them onto a newer RenkuOS tree silently reverts
-every later change in those files (on later RenkuOS revisions this
-includes firmware requirements in the system package and changes in
-`intel_gart.cpp` and `intel_extreme.cpp`). For a newer tree, write
-the overlay as a patch against the pinned base and merge it:
+## Merge the graphics changes into a newer tree
+
+Use a separate, clean checkout at the pinned revision as the patch base.
+The reconstruction above copies whole files, so its resulting checkout
+has local changes. Choose absolute paths for the clean base, generated
+patch and newer target. Run the first commands from this repository root.
 
 ```sh
-bash native/v164/make-patch.sh ../renku-v164 ../v164.patch   # a clean checkout at the pinned revision
-cd /path/to/newer/RenkuOS/Source
-git fetch https://github.com/chevydan6/Source.git d1c95db0420a50a429fef33d899baae22e6b0ce3
-git apply -3 --index ../v164.patch
+base=/absolute/path/to/clean-v164-base
+patch=/absolute/path/to/v164.patch
+target=/absolute/path/to/newer/RenkuOS/Source
+revision=d1c95db0420a50a429fef33d899baae22e6b0ce3
+git clone --filter=blob:none --no-checkout https://github.com/chevydan6/Source.git "$base"
+git -C "$base" checkout --detach "$revision"
+bash native/v164/make-patch.sh "$base" "$patch"
+git -C "$target" fetch https://github.com/chevydan6/Source.git "$revision"
+git -C "$target" apply -3 --index "$patch"
 ```
 
 The fetch gives git the base blobs it needs for the three-way merge.
