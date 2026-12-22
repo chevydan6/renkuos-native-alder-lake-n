@@ -37,7 +37,7 @@ d8c9d7f3b557b0cfc98d22cc14892d1c85d680e1a2bb64cb9f3e8a918220197a  3rdparty/mesa/
 9ddfe947cea81a15c94af6517e056c378645dc7b32550b2f7034bc4d7eeb26c0  3rdparty/mesa/patches/mesa-26.3.0/0056-anv-renkuos-recycle-bo-cache-indices.patch
 f9ccf8c1de485152a7d528b311a0f2060332671300f407633ea6e23c345f611d  3rdparty/mesa/patches/mesa-26.3.0/0057-anv-renkuos-encode-fallback-bindless-sba-address.patch
 9481290af05df909a6221e0a2b4eb4f66e67673c825d8831b803a105effe7ca3  3rdparty/mesa/patches/mesa-26.3.0/0058-anv-renkuos-pad-gfx120-graphics-push-state.patch
-d9a59c567d8ce3ea648d8bae8af1cf93dd4ddf6ae51ad6288ee518a476fdafc3  3rdparty/mesa/patches/mesa-26.3.0/0059-wsi-renkuos-handle-native-window-resize.patch
+3388153f71fc320b83c1128a5241e6570b8ec527bb977f682cb931c05784503e  3rdparty/mesa/patches/mesa-26.3.0/0059-wsi-renkuos-handle-native-window-resize.patch
 29f2073c48e5add2d4b0c0f5badbf5d4ea10c74a603160caeede48500055f0a9  3rdparty/mesa/patches/mesa-26.3.0/0060-anv-renkuos-limit-gfx120-descriptor-extension-advertising.patch
 60e7fbe52890228ba7d684a09d5cc0bc2b54dea9ac3a0902c750cb0d2c81bcf8  3rdparty/mesa/patches/mesa-26.3.0/0064-anv-renkuos-capture-uploaded-shader-code.patch
 a0a8c5cac6032fce66b9a59b3712708f25884c79552e7a6e0f4317d4496cdd4d  3rdparty/mesa/patches/mesa-26.3.0/0065-anv-mda-propagate-tar-write-errors.patch
