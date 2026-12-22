@@ -4,11 +4,16 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from PIL import Image, ImageDraw
+try:
+    from PIL import Image, ImageDraw
+    from tools.verify_n100_rm006_frame_set import EvidenceError, RUNS, verify_frame_set
+except ModuleNotFoundError as error:  # The tool and its tests need Pillow.
+    if error.name != "PIL":
+        raise
+    Image = None
 
-from tools.verify_n100_rm006_frame_set import EvidenceError, RUNS, verify_frame_set
 
-
+@unittest.skipIf(Image is None, "Pillow is not installed")
 class Rm006FrameSetTest(unittest.TestCase):
 	def setUp(self):
 		self.temp = tempfile.TemporaryDirectory(prefix="rm006-frame-set-")

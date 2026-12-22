@@ -18,8 +18,12 @@ import unittest
 
 
 SUITE = Path(__file__).with_name("n100_renkumark_suite.sh")
+# From the RenkuOS base tree; the overlay alone doesn't contain it.
+KERNEL_SETTINGS = SUITE.parents[6] / "data/settings/kernel/drivers/kernel"
 
 
+@unittest.skipUnless(KERNEL_SETTINGS.is_file(),
+    "needs the reconstructed RenkuOS source tree for data/settings/kernel/drivers/kernel")
 class RenkuMarkSuiteTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="rm-suite-test-")
@@ -209,7 +213,7 @@ exit 0
         relative = "home/config/settings/kernel/drivers/kernel"
         settings = self.boot / relative
         settings.parent.mkdir(parents=True)
-        template = (SUITE.parents[6] / "data/settings/kernel/drivers/kernel").read_bytes()
+        template = KERNEL_SETTINGS.read_bytes()
         payload = template.replace(b"#serial_debug_output false", b"serial_debug_output false")
         if altered:
             payload += b"syslog_debug_output false\n"

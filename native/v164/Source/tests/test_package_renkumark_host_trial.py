@@ -123,6 +123,8 @@ class PackageTrialPolicyTest(unittest.TestCase):
 		with self.assertRaisesRegex(RuntimeError, "add exactly"):
 			PACKAGE.validate_runtime_delta(base, updated, "a" * 64)
 
+	@unittest.skipUnless((SCRIPT.parents[1] / "data/settings/kernel/drivers/kernel").is_file(),
+		"needs the reconstructed RenkuOS source tree for data/settings/kernel/drivers/kernel")
 	def test_private_setting_preserves_v94_except_one_comment_marker(self):
 		source = SCRIPT.parents[1] / "data/settings/kernel/drivers/kernel"
 		base = source.read_bytes()

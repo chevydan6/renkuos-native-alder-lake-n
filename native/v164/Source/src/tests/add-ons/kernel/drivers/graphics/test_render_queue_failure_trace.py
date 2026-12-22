@@ -17,6 +17,8 @@ RENDER_DEVICE = ROOT / "src/add-ons/kernel/drivers/graphics/intel_extreme/render
 SMOKE_DIR = Path(os.environ.get("RENKU_PRIVATE_RCS_SMOKE_DIR",
 	ROOT / "src/tests/system/gpu/private_rcs"))
 SMOKE = SMOKE_DIR / "private_rcs_setup_smoke.cpp"
+needs_smoke = unittest.skipUnless(SMOKE.is_file(),
+	"private RCS smoke fixtures are not published; set RENKU_PRIVATE_RCS_SMOKE_DIR")
 FAILURE_RECORD = ROOT / "src/add-ons/kernel/bus_managers/intel_memory_owner/render/RenderQueueFailureInfoRecord.h"
 CSB_READER = ROOT / "src/add-ons/kernel/bus_managers/intel_memory_owner/IntelN100CsbReader.h"
 
@@ -159,6 +161,7 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 			with self.subTest(stage=stage):
 				self.assertIn(f'"{stage}"', body)
 
+	@needs_smoke
 	def test_setup_preflight_reports_its_first_failing_operation(self):
 		source = SOURCE.read_text(encoding="utf-8")
 		body = function_body(source, "RenderPrivateQueueSubmit")
@@ -209,6 +212,7 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 			with self.subTest(stage=stage):
 				self.assertIn(f"INTEL_RENDER_QUEUE_FAILURE_{stage}", body)
 
+	@needs_smoke
 	def test_failure_stage_reaches_the_private_smoke_caller(self):
 		abi = ABI.read_text(encoding="utf-8")
 		module = QUEUE_MODULE.read_text(encoding="utf-8")
@@ -232,6 +236,7 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 		)
 		self.assertIn("FailureStageName(submit.failure_stage)", smoke)
 
+	@needs_smoke
 	def test_private_failure_info_preserves_operation_and_cleanup_results(self):
 		abi = ABI.read_text(encoding="utf-8")
 		module = QUEUE_MODULE.read_text(encoding="utf-8")
@@ -304,12 +309,14 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 			"*_cleanupStatus = cleanupStatus;" in body,
 			"area deletion failure must reach the separate cleanup result")
 
+	@needs_smoke
 	def test_private_smoke_exposes_a_preflight_validator_failure_probe(self):
 		smoke = SMOKE.read_text(encoding="utf-8")
 		self.assertIn('"--inject-validator-failure"', smoke)
 		self.assertIn("expected_stage=stream_analysis", smoke)
 		self.assertIn("injectUnsupportedPacket))", smoke)
 
+	@needs_smoke
 	def test_owner_image_failure_reports_the_exact_queue_precondition(self):
 		abi = ABI.read_text(encoding="utf-8")
 		render = (ROOT / "src/add-ons/kernel/bus_managers/intel_memory_owner/NativeRender.inc").read_text(encoding="utf-8")
