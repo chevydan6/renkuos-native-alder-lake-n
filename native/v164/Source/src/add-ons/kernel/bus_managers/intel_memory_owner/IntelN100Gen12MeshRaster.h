@@ -155,7 +155,7 @@ private:
 					|| !Dynamic::MeshBlendMatches(attributes, blended)
 					|| discard != (attributes < 3)
 					|| Primitive::Decode(p, n, draw) != Primitive::Success
-					|| draw.instanceCount != 1 || draw.firstInstance)
+					|| !Primitive::WithinExecutionLimits(draw))
 					return false;
 				const auto& g = draw.geometry;
 				const unsigned vertices = g.indexed ? g.indexCount : g.vertexCount;

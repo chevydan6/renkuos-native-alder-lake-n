@@ -729,7 +729,7 @@ private:
 			return Reject(kDetailDrawState);
 		if (Primitive::Decode(p, n, draw) != Primitive::Success)
 			return Reject(kDetailPrimitiveDecode);
-		if (draw.instanceCount != 1 || draw.firstInstance)
+		if (!Primitive::WithinExecutionLimits(draw))
 			return Reject(kDetailInstanceShape);
 		const auto& d = draw.geometry;
 		const uint32_t vertexCount = d.indexed ? d.indexCount : d.vertexCount;

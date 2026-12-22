@@ -119,6 +119,21 @@ public:
 		return Success;
 	}
 
+	// The submit deadline is 100 ms and a timed-out RCS is not reset, so the
+	// GPU work of one draw must stay bounded. Instancing is never admitted
+	// (instanced fetch is rejected), and a zero stride lets the vertex count
+	// grow without growing the checked fetch range. Quake II's largest draws
+	// are a few thousand vertices.
+	static const uint32_t kMaxDrawVertices = UINT32_C(1) << 20;
+
+	static bool WithinExecutionLimits(const Draw& draw)
+	{
+		const IntelN100Gen12Geometry::Draw& geometry = draw.geometry;
+		return draw.instanceCount == 1 && draw.firstInstance == 0
+			&& (geometry.indexed ? geometry.indexCount : geometry.vertexCount)
+				<= kMaxDrawVertices;
+	}
+
 private:
 	static const uint32_t kRectListClearHeader = UINT32_C(0x7b000005);
 	static const uint32_t kRectListTopology = UINT32_C(15);

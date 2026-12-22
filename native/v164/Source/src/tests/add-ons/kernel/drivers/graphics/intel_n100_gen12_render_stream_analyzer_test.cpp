@@ -836,6 +836,62 @@ TestCtsTriangleListDirectTarget()
 	assert(!staged.GetOperation(2, draw));
 }
 
+// The submit deadline is 100 ms and a timed-out RCS is not reset, so the
+// GPU work of one accepted draw must stay bounded.
+static void
+TestRejectsUnboundedDrawExecution()
+{
+	uint32_t words[sizeof(kN100CtsTriangleListBatch) / sizeof(uint32_t)];
+	const size_t primitive = 505;
+	const Analyzer::BatchView staged = {UINT64_C(0xeffeffff8000), words,
+		sizeof(words)};
+	Analyzer::Workspace workspace = {};
+	Analyzer::StagedDrawAnalysis analysis = {};
+	Analyzer::Report report = {};
+	auto analyzeStaged = [&]() {
+		return Analyzer::AnalyzeStagedDraw(staged, AllowRange, NULL, workspace,
+			analysis, &report, Analyzer::RenderStageState::kBtpAlignment32Byte,
+			NULL, NULL, UINT64_C(0xeffeffffe100));
+	};
+	const uint32_t instanceCounts[] = {0, 2, UINT32_MAX};
+	for (uint32_t instances : instanceCounts) {
+		memcpy(words, kN100CtsTriangleListBatch, sizeof(words));
+		assert(words[primitive] == UINT32_C(0x7b000808)
+			&& words[primitive + 4] == 1);
+		words[primitive + 4] = instances;
+		assert(analyzeStaged() == Analyzer::UnsupportedPacket);
+		assert(report.dwordOffset == primitive);
+	}
+	memcpy(words, kN100CtsTriangleListBatch, sizeof(words));
+	words[primitive + 5] = words[primitive + 8] = 1;
+	assert(analyzeStaged() == Analyzer::UnsupportedPacket);
+	assert(report.dwordOffset == primitive);
+
+	// A zero stride keeps the checked fetch range at one element however
+	// many vertices are drawn, so the vertex count itself is capped.
+	const uint32_t limit = IntelN100Gen12PrimitiveDecoder::kMaxDrawVertices;
+	const uint32_t vertexCounts[] = {limit, limit + 1, UINT32_MAX - 1};
+	for (uint32_t vertices : vertexCounts) {
+		uint32_t stream[32] = {};
+		size_t count = AppendVertexInputState(stream, UINT64_C(0x200000), 0);
+		count += AppendDraw(stream + count, 0, vertices);
+		stream[count++] = UINT32_C(0x05000000);
+		const Analyzer::BatchView view = {UINT64_C(0xa000), stream,
+			count * sizeof(uint32_t)};
+		RangeLog ranges = {};
+		Analyzer::Analysis draw = {};
+		const Analyzer::Result result = Analyzer::Analyze(&view, 1, AllowRange,
+			&ranges, draw, &report);
+		if (vertices == limit) {
+			assert(result == Analyzer::Success && draw.drawCount == 1);
+			assert(ranges.calls == 1 && ranges.byteCount == 4);
+		} else {
+			assert(result == Analyzer::UnsupportedPacket);
+			assert(report.dwordOffset == 18 && ranges.calls == 0);
+		}
+	}
+}
+
 static void
 TestAnalyzesBoundedV56RectListCopy()
 {
@@ -2143,6 +2199,7 @@ main()
 	TestAnalyzesBoundedV56RectListCopy();
 	TestV91PairedTiledReadback();
 	TestCtsTriangleListDirectTarget();
+	TestRejectsUnboundedDrawExecution();
 	TestCapturesRenderStageAndSbaStateAtFirstDirectDraw();
 	TestRejectsSbeSwizzleThatEscapesTheDeclaredOutputRange();
 	TestRejectsReservedSbeSwizzleBits();
