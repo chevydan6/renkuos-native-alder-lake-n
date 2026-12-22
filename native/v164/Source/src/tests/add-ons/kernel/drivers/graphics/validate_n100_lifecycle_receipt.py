@@ -89,6 +89,24 @@ def parse_kernel_reclaim_line(line):
 	return parsed
 
 
+_MAX_JSON_DEPTH = 512
+
+
+def _json_too_deep(value):
+	# Python 3.14's json no longer raises RecursionError on deep input,
+	# so bound the nesting explicitly, without recursion.
+	stack = [(value, 1)]
+	while stack:
+		item, depth = stack.pop()
+		if depth > _MAX_JSON_DEPTH:
+			return True
+		if isinstance(item, dict):
+			stack.extend((child, depth + 1) for child in item.values())
+		elif isinstance(item, list):
+			stack.extend((child, depth + 1) for child in item)
+	return False
+
+
 def _load_json_bytes(data, name):
 	try:
 		value = json.loads(data.decode("utf-8"))
@@ -96,19 +114,13 @@ def _load_json_bytes(data, name):
 		raise ReceiptError(f"{name} nesting exceeds JSON parser limit") from error
 	except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
 		raise ReceiptError(f"{name} is not valid UTF-8 JSON: {error}") from error
+	_need(not _json_too_deep(value), f"{name} nesting exceeds JSON parser limit")
 	_need(type(value) is dict, f"{name} must be an object")
 	return value
 
 
 def _load_receipt_bytes(data):
-	try:
-		value = json.loads(data.decode("utf-8"))
-	except RecursionError as error:
-		raise ReceiptError("lifecycle receipt nesting exceeds JSON parser limit") from error
-	except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
-		raise ReceiptError(f"lifecycle receipt is not valid UTF-8 JSON: {error}") from error
-	_need(type(value) is dict, "lifecycle receipt must be an object")
-	return value
+	return _load_json_bytes(data, "lifecycle receipt")
 
 
 def _sha256(data):

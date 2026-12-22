@@ -18,6 +18,8 @@ import unittest
 
 
 SUITE = Path(__file__).with_name("n100_renkumark_suite.sh")
+# From the RenkuOS base tree; the overlay alone doesn't contain it.
+KERNEL_SETTINGS = SUITE.parents[6] / "data/settings/kernel/drivers/kernel"
 
 
 class RenkuMarkSuiteTest(unittest.TestCase):
@@ -206,10 +208,12 @@ exit 0
             stream.write(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {relative}\n")
 
     def _add_private_settings(self, altered=False):
+        if not KERNEL_SETTINGS.is_file():
+            self.skipTest("missing reconstructed source fixture data/settings/kernel/drivers/kernel")
         relative = "home/config/settings/kernel/drivers/kernel"
         settings = self.boot / relative
         settings.parent.mkdir(parents=True)
-        template = (SUITE.parents[6] / "data/settings/kernel/drivers/kernel").read_bytes()
+        template = KERNEL_SETTINGS.read_bytes()
         payload = template.replace(b"#serial_debug_output false", b"serial_debug_output false")
         if altered:
             payload += b"syslog_debug_output false\n"

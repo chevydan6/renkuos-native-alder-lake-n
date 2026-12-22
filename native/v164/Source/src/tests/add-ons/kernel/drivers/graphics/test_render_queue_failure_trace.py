@@ -17,6 +17,9 @@ RENDER_DEVICE = ROOT / "src/add-ons/kernel/drivers/graphics/intel_extreme/render
 SMOKE_DIR = Path(os.environ.get("RENKU_PRIVATE_RCS_SMOKE_DIR",
 	ROOT / "src/tests/system/gpu/private_rcs"))
 SMOKE = SMOKE_DIR / "private_rcs_setup_smoke.cpp"
+SMOKE_HEADER = SMOKE_DIR / "private_rcs_smoke.h"
+needs_smoke = unittest.skipUnless(SMOKE.is_file(),
+	"missing private_rcs_setup_smoke.cpp; set RENKU_PRIVATE_RCS_SMOKE_DIR")
 FAILURE_RECORD = ROOT / "src/add-ons/kernel/bus_managers/intel_memory_owner/render/RenderQueueFailureInfoRecord.h"
 CSB_READER = ROOT / "src/add-ons/kernel/bus_managers/intel_memory_owner/IntelN100CsbReader.h"
 
@@ -159,33 +162,39 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 			with self.subTest(stage=stage):
 				self.assertIn(f'"{stage}"', body)
 
+	PREFLIGHT_STAGES = (
+		("RANGE_RESOLUTION", "range_resolution"),
+		("ARENA_TICKET", "arena_ticket"),
+		("COMMAND_SNAPSHOT", "command_snapshot"),
+		("STREAM_ANALYSIS", "stream_analysis"),
+		("STREAM_CLASSIFICATION", "stream_classification"),
+		("SETUP_PLAN", "setup_plan"),
+		("SETUP_AUXILIARY", "setup_auxiliary"),
+		("SETUP_AUXILIARY_BIND", "setup_auxiliary_bind"),
+		("SETUP_IMAGE_BIND", "setup_image_bind"),
+		("SETUP_SNAPSHOT", "setup_snapshot"),
+		("SETUP_SNAPSHOT_SIZE", "setup_snapshot_size"),
+		("SETUP_IMAGE_BUILD", "setup_image_build"),
+		("SETUP_IMAGE_VALIDATE", "setup_image_validate"),
+	)
+
 	def test_setup_preflight_reports_its_first_failing_operation(self):
 		source = SOURCE.read_text(encoding="utf-8")
 		body = function_body(source, "RenderPrivateQueueSubmit")
 		abi = ABI.read_text(encoding="utf-8")
-		smoke = SMOKE.read_text(encoding="utf-8")
-		stages = (
-			("RANGE_RESOLUTION", "range_resolution"),
-			("ARENA_TICKET", "arena_ticket"),
-			("COMMAND_SNAPSHOT", "command_snapshot"),
-			("STREAM_ANALYSIS", "stream_analysis"),
-			("STREAM_CLASSIFICATION", "stream_classification"),
-			("SETUP_PLAN", "setup_plan"),
-			("SETUP_AUXILIARY", "setup_auxiliary"),
-			("SETUP_AUXILIARY_BIND", "setup_auxiliary_bind"),
-			("SETUP_IMAGE_BIND", "setup_image_bind"),
-			("SETUP_SNAPSHOT", "setup_snapshot"),
-			("SETUP_SNAPSHOT_SIZE", "setup_snapshot_size"),
-			("SETUP_IMAGE_BUILD", "setup_image_build"),
-			("SETUP_IMAGE_VALIDATE", "setup_image_validate"),
-		)
-		for stage, name in stages:
+		for stage, _ in self.PREFLIGHT_STAGES:
 			with self.subTest(stage=stage):
 				constant = f"INTEL_RENDER_QUEUE_FAILURE_{stage}"
 				self.assertIn(constant, abi)
 				owner = (function_body(source, "RenderQueueClassifySnapshot")
 					if stage == "STREAM_ANALYSIS" else body)
 				self.assertRegex(owner, rf"failureCode\s*=\s*{constant}")
+
+	@needs_smoke
+	def test_smoke_caller_names_the_preflight_failure_stages(self):
+		smoke = SMOKE.read_text(encoding="utf-8")
+		for _, name in self.PREFLIGHT_STAGES:
+			with self.subTest(stage=name):
 				self.assertIn(f'"{name}"', smoke)
 
 	def test_early_returns_set_a_submit_failure_stage(self):
@@ -209,11 +218,10 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 			with self.subTest(stage=stage):
 				self.assertIn(f"INTEL_RENDER_QUEUE_FAILURE_{stage}", body)
 
-	def test_failure_stage_reaches_the_private_smoke_caller(self):
+	def test_failure_stage_reaches_the_ioctl_caller(self):
 		abi = ABI.read_text(encoding="utf-8")
 		module = QUEUE_MODULE.read_text(encoding="utf-8")
 		driver = RENDER_DEVICE.read_text(encoding="utf-8")
-		smoke = SMOKE.read_text(encoding="utf-8")
 		self.assertIn("uint32_t failure_stage;", abi)
 		self.assertIn("uint32* failureStage", module)
 		self.assertRegex(
@@ -230,7 +238,10 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 				re.DOTALL,
 			),
 		)
-		self.assertIn("FailureStageName(submit.failure_stage)", smoke)
+
+	@needs_smoke
+	def test_smoke_caller_reports_the_submit_failure_stage(self):
+		self.assertIn("FailureStageName(submit.failure_stage)", SMOKE.read_text(encoding="utf-8"))
 
 	def test_private_failure_info_preserves_operation_and_cleanup_results(self):
 		abi = ABI.read_text(encoding="utf-8")
@@ -238,7 +249,6 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 		driver = RENDER_DEVICE.read_text(encoding="utf-8")
 		owner = SOURCE.read_text(encoding="utf-8")
 		record = FAILURE_RECORD.read_text(encoding="utf-8")
-		smoke = SMOKE.read_text(encoding="utf-8")
 		self.assertIn("INTEL_RENDER_IOCTL_QUEUE_FAILURE_INFO", abi)
 		self.assertIn("struct intel_render_queue_failure_info", abi)
 		self.assertIn("IntelRenderQueueFailureInfoRequestIsValid", abi)
@@ -249,9 +259,13 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 		self.assertIn("INTEL_RENDER_QUEUE_FAILURE_INFO_CLEANUP_VALID", record)
 		self.assertIn("RecordCleanup", record)
 		self.assertIn("operation_status", record)
+		self.assertIn("static_assert(sizeof(intel_render_queue_submit) == 56", abi)
+
+	@needs_smoke
+	def test_smoke_caller_decodes_private_failure_info(self):
+		smoke = SMOKE.read_text(encoding="utf-8")
 		self.assertIn("DecodeFailureInfo", smoke)
 		self.assertIn("errno", smoke)
-		self.assertIn("static_assert(sizeof(intel_render_queue_submit) == 56", abi)
 
 	def test_failure_info_remains_readable_after_queue_admission_closes(self):
 		abi = ABI.read_text(encoding="utf-8")
@@ -304,6 +318,7 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 			"*_cleanupStatus = cleanupStatus;" in body,
 			"area deletion failure must reach the separate cleanup result")
 
+	@needs_smoke
 	def test_private_smoke_exposes_a_preflight_validator_failure_probe(self):
 		smoke = SMOKE.read_text(encoding="utf-8")
 		self.assertIn('"--inject-validator-failure"', smoke)
@@ -314,8 +329,6 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 		abi = ABI.read_text(encoding="utf-8")
 		render = (ROOT / "src/add-ons/kernel/bus_managers/intel_memory_owner/NativeRender.inc").read_text(encoding="utf-8")
 		owner = SOURCE.read_text(encoding="utf-8")
-		smoke_header = (SMOKE_DIR / "private_rcs_smoke.h").read_text(encoding="utf-8")
-		smoke = SMOKE.read_text(encoding="utf-8")
 		self.assertIn("INTEL_RENDER_QUEUE_FAILURE_DETAIL_OWNER_IMAGE_GATE", abi)
 		for operation in (
 			"BACKING_NOT_READY",
@@ -353,9 +366,17 @@ class RenderQueueFailureTraceTest(unittest.TestCase):
 		self.assertIn("NativeRenderQueueBackingFailure", render)
 		self.assertIn("NativeRenderQueueBootstrapFailure", render)
 		self.assertIn("RenderQueueRecordOwnerImageFailure", owner)
+
+	@needs_smoke
+	def test_smoke_caller_reports_the_owner_image_operation(self):
+		smoke = SMOKE.read_text(encoding="utf-8")
 		self.assertIn("OwnerImageOperationName", smoke)
 		self.assertIn("owner_operation=%s", smoke)
-		self.assertIn("DecodeFailureInfo", smoke_header)
+
+	@unittest.skipUnless(SMOKE_HEADER.is_file(),
+		"missing private_rcs_smoke.h; set RENKU_PRIVATE_RCS_SMOKE_DIR")
+	def test_smoke_header_declares_the_failure_decoder(self):
+		self.assertIn("DecodeFailureInfo", SMOKE_HEADER.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

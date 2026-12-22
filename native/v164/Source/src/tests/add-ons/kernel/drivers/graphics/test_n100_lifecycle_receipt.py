@@ -12,7 +12,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from validate_n100_lifecycle_receipt import (
-	ReceiptError, _read_limited, parse_kernel_reclaim_line, validate_receipt)
+	ReceiptError, _load_json_bytes, _load_receipt_bytes, _read_limited,
+	parse_kernel_reclaim_line, validate_receipt)
 
 
 _CANDIDATE = "V-next-test"
@@ -204,6 +205,19 @@ class LifecycleReceiptTest(unittest.TestCase):
 			path.write_bytes(b"12345")
 			with self.assertRaisesRegex(ReceiptError, "exceeds 4-byte limit"):
 				_read_limited(path, 4, "kernel log")
+
+	def test_receipt_and_capture_manifest_apply_the_same_json_nesting_limit(self):
+		def nested_object(array_count):
+			return b'{"data":' + b"[" * array_count + b"0" + b"]" * array_count + b"}"
+
+		for name, load in (
+			("lifecycle receipt", _load_receipt_bytes),
+			("capture manifest", lambda data: _load_json_bytes(data, "capture manifest")),
+		):
+			with self.subTest(document=name):
+				self.assertIn("data", load(nested_object(510)))
+				with self.assertRaisesRegex(ReceiptError, f"{name} nesting exceeds"):
+					load(nested_object(511))
 
 	def test_cli_rejects_deeply_nested_receipt_without_traceback(self):
 		value = receipt()

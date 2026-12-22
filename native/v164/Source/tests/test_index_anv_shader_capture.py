@@ -396,6 +396,8 @@ class CaptureIndexerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid run_id"):
             CAPTURE.checked_label("run_id", "../outside")
 
+    @unittest.skipUnless(CAPTURE.CAPTURE_PROCEDURE.is_file(),
+                         "docs/rm006-shader-identity-capture.md is not published")
     def test_record_binds_candidate_manifest_and_log_hashes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
