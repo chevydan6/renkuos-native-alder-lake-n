@@ -2901,6 +2901,15 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 	if (fHdmiContext != NULL || request_type_c_raster(PortIndex()))
 		return _SetRasterMode(target);
 
+	// Alder Lake Type-C ports need their own PHY and PLL sequence. The combo
+	// PHY path below would reprogram a DPLL that drives another output.
+	if (gInfo->shared_info->device_type.IsModel(INTEL_MODEL_ALDM)
+		&& (PortIndex() == INTEL_PORT_F || PortIndex() == INTEL_PORT_G)) {
+		ERROR("%s: %s: Type-C mode setting not supported\n", __func__,
+			PortName());
+		return B_NOT_SUPPORTED;
+	}
+
 	display_timing hardwareTarget = target->timing;
 	bool needsScaling = false;
 	if ((PortIndex() == INTEL_PORT_A)
