@@ -4,6 +4,8 @@ This project develops a native graphics driver and graphics stack for RenkuOS on
 
 ## Current status
 
+**[Experimental N100 Setup V165](https://github.com/chevydan6/renkuos-native-alder-lake-n/releases/tag/n100-v165-setup-1)** · [Offline installation and rollback](native/v165/installer/) · Host-tested packages for compatible N100 test volumes. Physical qualification pending.
+
 **[Download N100 Setup V164](https://github.com/chevydan6/renkuos-native-alder-lake-n/releases/tag/n100-v164-setup-1)** · [Installation and rollback guide](native/v164/installer/) · Experimental, for compatible offline RenkuOS test volumes only.
 
 **[V165 integration source based on V164](native/v164/)** includes the current N100 graphics overlay, checksums, build instructions and test scope. The V164 download retains its original package metadata and binaries.
