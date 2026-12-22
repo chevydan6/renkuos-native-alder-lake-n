@@ -13,7 +13,7 @@ provides	{
 }
 requires	{
 	vulkan_loader>=1.4.363
-	lib:libroot
+	haiku >= r1~beta6
 	lib:libz>=1.3.2
 	lib:libexpat>=1.12.2
 	lib:libstdc++>=6.0.32

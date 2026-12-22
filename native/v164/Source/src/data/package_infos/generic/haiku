@@ -17,7 +17,6 @@ licenses {
 flags			system_package
 
 provides {
-    lib:libroot
 #if defined(HAIKU_PACKAGING_ARCH_x86_64)
 	haiku=%HAIKU_VERSION% compat>=R1~alpha4_pm_hrev51198
 #elif defined(HAIKU_PACKAGING_ARCH_x86_gcc2)

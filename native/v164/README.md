@@ -40,6 +40,27 @@ and [patch application script](Source/build/scripts/apply_mesa_anv_patches).
 The test harness also uses external capture files. This publication contains
 no game assets, operational logs, private boot images or prebuilt driver binaries.
 
+## Enable GPU command submission
+
+The render device refuses queue creation and submission until the
+administrator enables it in
+`/boot/system/settings/kernel/drivers/intel_extreme_private_rcs`:
+
+```
+enabled true
+public_enabled true
+```
+
+- `enabled true` alone admits only the private query
+  (`RENKUOS_PRIVATE_RCS=1` in ANV, effective UID 0).
+- `public_enabled true` also lets the ordinary device query admit
+  any client. RenkuOS runs every application as UID 0, so the
+  command validation in `intel_memory_owner` is the only check on
+  what a client submits.
+
+The file is read on every device query; admission lasts until the
+client closes the device.
+
 ## Standalone binding regression
 
 Run from the overlay's Source directory or the reconstructed source root.
