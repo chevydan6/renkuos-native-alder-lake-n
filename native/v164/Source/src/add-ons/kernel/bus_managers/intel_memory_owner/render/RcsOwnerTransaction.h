@@ -63,17 +63,20 @@ public:
 	};
 
 	// Both multi-draw uploads and ordinary output draws can still be
-	// executing after 20 ms. Keep bootstrap and setup on the short wait.
+	// executing after 20 ms, including the first draw after a cold bootstrap
+	// (ColdDeadline reserves its window). Keep setup on the short wait.
 	static bool
 	ExtendedCsbWait(bool coldBootstrap, bool setupOnly, bool outputDraw,
 		bool upload)
 	{
-		return !coldBootstrap && !setupOnly && (outputDraw || upload);
+		(void)coldBootstrap;
+		return !setupOnly && (outputDraw || upload);
 	}
 
-	// Allow a single 40 ms wait only with 30 ms left for owner work.
-	// Limit polling even when publication takes longer than expected.
-	// Otherwise retain the original client wait and owner failure path.
+	// An extended wait gets the whole owner window except 30 ms for the
+	// retirement work after it, when at least 70 ms remain. The cutoff limits
+	// polling even when publication takes longer than expected. Otherwise
+	// retain the original 20 ms client wait and owner failure path.
 	static uint64_t
 	ClientCsbBudget(bool extendedWait, uint64_t now, uint64_t ownerDeadline,
 		uint64_t& cutoff)
@@ -82,7 +85,8 @@ public:
 		if (!extendedWait || now >= ownerDeadline || ownerDeadline - now < 70000)
 			return 20000;
 		cutoff = ownerDeadline - 30000;
-		return 40000;
+		const uint64_t budget = cutoff - now;
+		return budget < 250000 ? budget : 250000;
 	}
 
 	struct Request {

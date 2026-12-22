@@ -4528,7 +4528,7 @@ RenderQueueRunClientTransaction(void* opaque, void* hardware,
 		extendedWait ? HandshakeTime(NULL) : 0, deadline, cutoff);
 	NativeGpu::RcsOwnerTransaction::Request transactionRequest = {
 		request.queueSequence, request.clientTag, request.retireTag, sRenderCursor,
-		initialAwayTag, budget, 2048,
+		initialAwayTag, budget, 16384,
 		request.image.clientDescriptor, request.image.retireDescriptor,
 		request.image.cookieGpu, request.nonce, request.sequence, 128, true};
 	if (!request.queue->BeginPublicationAttempt(request.queueSequence))
@@ -6890,7 +6890,7 @@ RenderPrivateQueueSubmit(uint64 id, uint64 queueHandle,
 					failureCode = INTEL_RENDER_QUEUE_FAILURE_OWNER_TRANSACTION;
 					const RenderBufferSession* priorSession = sRenderQueuePriorSession;
 					const status_t executed = NativeRenderExecutePrivateQueue(work,
-						system_time() + 100000);
+						system_time() + kNativeRenderQueueBudget);
 					releasedBeforeStore = transaction.releasedBeforeStore
 						&& !(executed == B_OK && transaction.safeAbort);
 					// A successful context change can release a closed session's

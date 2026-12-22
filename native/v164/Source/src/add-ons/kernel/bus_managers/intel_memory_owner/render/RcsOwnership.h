@@ -37,7 +37,8 @@ public:
   return true;
  }
  Admission Begin(uint64_t generation, uint64_t handoff, uint64_t request) {
-  if(fState != Granted || !Matches(generation, handoff))return Unavailable;
+  if(fState != Granted || !Matches(generation, handoff) || fFaulted)
+   return Unavailable;
   if(fActive)return Busy;
   if(request == 0 || request <= fRequest)return Unavailable;
   fRequest = request;
@@ -54,8 +55,7 @@ public:
   return true;
  }
  // retired means engine-specific completion and visibility were proven outside
- // this class. Uncertain work permanently retains the hold until reboot. No
- // recovery/reset API is provided by this foundation.
+ // this class. Uncertain work permanently retains the hold until reboot.
  bool Finish(uint64_t generation, uint64_t handoff, uint64_t request,
   bool retired) {
   if((fState != Granted && fState != Draining) || !fActive
@@ -65,9 +65,29 @@ public:
    return true;
   }
   fActive = false;
+  fFaulted = false;
   if(fState == Draining)fState = Legacy;
   return true;
  }
+ // Instead of Finish(false): the request failed, but its caller still retains
+ // every resource the hardware may use and released its power requests. The
+ // backing hold stays; only a trusted reset (BeginRecovery) may run next, and
+ // its retired Finish ends the fault.
+ bool Fault(uint64_t generation, uint64_t handoff, uint64_t request) {
+  if(fState != Granted || !fActive || fFaulted
+   || !Matches(generation, handoff) || request != fRequest)return false;
+  fFaulted = true;
+  return true;
+ }
+ Admission BeginRecovery(uint64_t generation, uint64_t handoff,
+  uint64_t request) {
+  if(fState != Granted || !fFaulted || !fActive
+   || !Matches(generation, handoff) || request == 0 || request <= fRequest)
+   return Unavailable;
+  fRequest = request;
+  return Accepted;
+ }
+ bool Faulted() const { return fFaulted; }
  State Current() const { return fState; }
  bool HoldsBacking() const { return fActive; }
 private:
@@ -77,6 +97,7 @@ private:
  }
  State fState = Legacy;
  bool fActive = false;
+ bool fFaulted = false;
  uint64_t fGeneration = 0, fHandoff = 0, fRequest = 0;
 };
 }

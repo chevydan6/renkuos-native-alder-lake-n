@@ -33,15 +33,20 @@ public:
 	};
 	// Future trusted reset callback only. False retains every wake request;
 	// failure is NOT permission to release power or DMA. No userspace callbacks.
+	// A caller whose failed work is already contained (the private RCS queue
+	// retains its own resources) may ask for the wake requests to be released
+	// anyway, so a later reset can acquire them again.
 	typedef bool (*Operation)(void*, uint64_t deadline);
 	IntelN100ForcewakeGroup() : fUsed(false), fIO(), fReport(), fStart(0), fLast(0) {}
 	const Report& LastReport() const { return fReport; }
 	Error Run(const IO& io, uint32_t identity, uint8_t revision, uint32_t rawFuse,
-		Operation operation = NULL)
+		Operation operation = NULL, uint64_t workBudget = 100000,
+		bool releaseAfterFailedWork = false)
 	{
 		if (fUsed) return AlreadyUsed;
 		fUsed = true;
-		if (!io.now || !io.safe || !io.readAck || !io.writeRequest || !io.pause)
+		if (!io.now || !io.safe || !io.readAck || !io.writeRequest || !io.pause
+			|| workBudget == 0 || workBudget > 400000)
 			return Fail(InvalidIO);
 		IntelN100ResetDomains plan = {};
 		if (!intel_n100_reset_domains(identity, revision, rawFuse, plan))
@@ -74,16 +79,20 @@ public:
 		}
 		fReport.stage = VerifyHeld;
 		if (!Verify(plan.count, true)) return Error(fReport.error);
+		Error workError = Ok;
 		if (operation != NULL) {
 			fReport.stage = Work;
 			if (!Check()) return Error(fReport.error);
 			if (1000000 - (fLast - fStart) < 400000) return Fail(TotalTimeout);
-			const uint64_t deadline = fLast + 100000;
+			const uint64_t deadline = fLast + workBudget;
 			fReport.workCalled = 1;
 			bool success = operation(io.context, deadline);
 			if (!Check()) return Error(fReport.error);
-			if (fLast >= deadline) return Fail(WorkTimeout);
-			if (!success) return Fail(WorkFailed);
+			// Work that succeeded is not a timeout, even if it returned late.
+			if (!success)
+				workError = fLast >= deadline ? WorkTimeout : WorkFailed;
+			if (workError != Ok && !releaseAfterFailedWork)
+				return Fail(workError);
 			if (!Verify(plan.count, true)) return Error(fReport.error);
 		}
 		// Release the exact acquired set in reverse. One failed clear stops
@@ -98,7 +107,8 @@ public:
 		fReport.stage = VerifyReleased;
 		if (!Verify(plan.count, false)) return Error(fReport.error);
 		fReport.stage = Complete;
-		return Ok;
+		// Released, but the caller must still see that its work failed.
+		return workError == Ok ? Ok : Fail(workError);
 	}
 
 private:

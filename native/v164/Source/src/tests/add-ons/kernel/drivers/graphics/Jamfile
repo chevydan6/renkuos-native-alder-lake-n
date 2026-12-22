@@ -26,6 +26,14 @@ SimpleTest intel_n100_client_vm_test : intel_n100_client_vm_test.cpp ;
 
 SimpleTest intel_n100_rcs_engine_test : intel_n100_rcs_engine_test.cpp ;
 
+SimpleTest intel_n100_forcewake_group_test :
+	intel_n100_forcewake_group_test.cpp
+;
+
+SimpleTest intel_n100_rcs_ownership_test :
+	intel_n100_rcs_ownership_test.cpp
+;
+
 SimpleTest intel_n100_rcs_anv_init_policy_test :
 	intel_n100_rcs_anv_init_policy_test.cpp
 ;

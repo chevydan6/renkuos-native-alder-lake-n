@@ -104,15 +104,17 @@ main()
 	uint64_t bootstrapDeadline = 0;
 	assert(!Bootstrap::ColdDeadline(100, 100, bootstrapDeadline));
 	assert(!Bootstrap::ColdDeadline(100, 99, bootstrapDeadline));
-	assert(!Bootstrap::ColdDeadline(100, 80099, bootstrapDeadline));
-	assert(Bootstrap::ColdDeadline(100, 80100, bootstrapDeadline));
+	assert(!Bootstrap::ColdDeadline(100, 150099, bootstrapDeadline));
+	assert(Bootstrap::ColdDeadline(100, 150100, bootstrapDeadline));
 	assert(bootstrapDeadline == 50100);
 	// V11 reached the CSB poll 29,343 us after starting bootstrap. Even at
 	// minimum admission, the 10 ms final-check reserve must leave a poll.
 	assert(bootstrapDeadline - (100 + 29343) > 10000);
-	assert(Bootstrap::ColdDeadline(UINT64_MAX - 100000, UINT64_MAX,
+	assert(!Bootstrap::ColdDeadline(UINT64_MAX - 100000, UINT64_MAX,
 		bootstrapDeadline));
-	assert(bootstrapDeadline == UINT64_MAX - 30000);
+	assert(Bootstrap::ColdDeadline(UINT64_MAX - 250000, UINT64_MAX,
+		bootstrapDeadline));
+	assert(bootstrapDeadline == UINT64_MAX - 100000);
 
 	IntelN100ContextStatus standalone;
 	assert(standalone.Arm(1, 1, 0));
